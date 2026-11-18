@@ -16,6 +16,7 @@ package gcp
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
@@ -48,6 +49,7 @@ import (
 	"github.com/transparency-dev/tessera/fsck"
 	storage "github.com/transparency-dev/tessera/storage/internal"
 	"golang.org/x/mod/sumdb/note"
+	"google.golang.org/api/option"
 )
 
 func init() {
@@ -1415,6 +1417,101 @@ func TestObjectExists(t *testing.T) {
 				t.Errorf("objectExists(%q) = %t, want %t", test.obj, got, test.want)
 			}
 		})
+	}
+}
+
+func gzipBytes(t *testing.T, data []byte) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	zw := gzip.NewWriter(&buf)
+	if _, err := zw.Write(data); err != nil {
+		t.Fatalf("gzip Write: %v", err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatalf("gzip Close: %v", err)
+	}
+	return buf.Bytes()
+}
+
+// newFakeGCSStorage points a real *gcs.Client (JSON reads) at an httptest fake.
+// Like TestSetObjectBucketPrefixIdempotentRecovery, callers pin the client's
+// HTTP JSON-API wire shape.
+func newFakeGCSStorage(t *testing.T, h http.HandlerFunc, tr *http.Transport) *gcsStorage {
+	t.Helper()
+	srv := httptest.NewServer(h)
+	t.Cleanup(srv.Close)
+	t.Setenv("STORAGE_EMULATOR_HOST", strings.TrimPrefix(srv.URL, "http://"))
+	c, err := gcs.NewClient(t.Context(), gcs.WithJSONReads(), option.WithHTTPClient(&http.Client{Transport: tr}))
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := c.Close(); err != nil {
+			t.Logf("Close: %v", err)
+		}
+	})
+	return &gcsStorage{gcsClient: c, bucket: "test-bucket"}
+}
+
+func TestGetObjectGzipDecompressedByClient(t *testing.T) {
+	want := []byte("bundle-bytes")
+	stored := gzipBytes(t, want)
+	s := newFakeGCSStorage(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Encoding", "gzip")
+		_, _ = w.Write(stored)
+	}, &http.Transport{})
+
+	got, _, err := s.getObject(t.Context(), "obj")
+	if err != nil {
+		t.Fatalf("getObject: %v", err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Fatalf("getObject = %q, want %q", got, want)
+	}
+}
+
+func TestGetObjectGzipDecompressedByServer(t *testing.T) {
+	want := []byte("bundle-bytes")
+	s := newFakeGCSStorage(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("X-Goog-Stored-Content-Encoding", "gzip")
+		_, _ = w.Write(want)
+	}, &http.Transport{DisableCompression: true})
+
+	got, _, err := s.getObject(t.Context(), "obj")
+	if err != nil {
+		t.Fatalf("getObject: %v", err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Fatalf("getObject = %q, want %q", got, want)
+	}
+}
+
+func TestGetObjectGzipNotDecompressedByClient(t *testing.T) {
+	want := []byte("bundle-bytes")
+	stored := gzipBytes(t, want)
+	// DisableCompression simulates the gRPC GCS client, which leaves gzip intact.
+	s := newFakeGCSStorage(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Encoding", "gzip")
+		_, _ = w.Write(stored)
+	}, &http.Transport{DisableCompression: true})
+
+	got, _, err := s.getObject(t.Context(), "obj")
+	if err != nil {
+		t.Fatalf("getObject: %v", err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Fatalf("getObject = %q, want %q", got, want)
+	}
+}
+
+func TestGetObjectGzipInvalidNotDecompressedByClient(t *testing.T) {
+	s := newFakeGCSStorage(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Encoding", "gzip")
+		_, _ = w.Write([]byte("not-gzip"))
+	}, &http.Transport{DisableCompression: true})
+
+	if _, _, err := s.getObject(t.Context(), "obj"); err == nil {
+		t.Fatal("getObject succeeded on invalid gzip, want error")
 	}
 }
 
