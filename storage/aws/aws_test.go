@@ -52,6 +52,7 @@ import (
 	"github.com/transparency-dev/tessera"
 	"github.com/transparency-dev/tessera/api"
 	"github.com/transparency-dev/tessera/api/layout"
+	"github.com/transparency-dev/tessera/ctonly"
 	"github.com/transparency-dev/tessera/fsck"
 	storage "github.com/transparency-dev/tessera/storage/internal"
 	"golang.org/x/mod/sumdb/note"
@@ -437,6 +438,35 @@ func TestMySQLSequencerRoundTrip(t *testing.T) {
 	}
 	if !more {
 		t.Errorf("more: false, expected true")
+	}
+}
+
+func TestAddEntryTooLarge(t *testing.T) {
+	// The size check happens before the entry is queued, so no backing infrastructure is needed.
+	a := &Appender{}
+	ctAdd := tessera.NewCertificateTransparencyAppender(&tessera.Appender{Add: a.Add})
+
+	for _, test := range []struct {
+		desc string
+		add  func(context.Context) tessera.IndexFuture
+	}{
+		{
+			desc: "standard entry",
+			add: func(ctx context.Context) tessera.IndexFuture {
+				return a.Add(ctx, tessera.NewEntry(make([]byte, defaultSeqTableMaxBatchByteSize+1)))
+			},
+		}, {
+			desc: "CT entry (Data nil prior to sequencing)",
+			add: func(ctx context.Context) tessera.IndexFuture {
+				return ctAdd(ctx, &ctonly.Entry{Certificate: make([]byte, defaultSeqTableMaxBatchByteSize)})
+			},
+		},
+	} {
+		t.Run(test.desc, func(t *testing.T) {
+			if _, err := test.add(t.Context())(); !errors.Is(err, tessera.ErrEntryTooLarge) {
+				t.Fatalf("Add: got err %v, want error wrapping ErrEntryTooLarge", err)
+			}
+		})
 	}
 }
 

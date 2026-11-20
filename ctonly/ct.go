@@ -38,6 +38,7 @@ package ctonly
 import (
 	"crypto/sha256"
 	"errors"
+	"math"
 
 	"github.com/transparency-dev/merkle/rfc6962"
 	"golang.org/x/crypto/cryptobyte"
@@ -62,7 +63,7 @@ type Entry struct {
 // Note that this will include data which IS NOT directly committed to by the entry's
 // MerkleLeafHash.
 func (c Entry) LeafData(idx uint64) []byte {
-	b := cryptobyte.NewBuilder([]byte{})
+	b := cryptobyte.NewBuilder(make([]byte, 0, c.SerializedLen()))
 	b.AddUint64(uint64(c.Timestamp))
 	if !c.IsPrecert {
 		b.AddUint16(0 /* entry_type = x509_entry */)
@@ -89,6 +90,38 @@ func (c Entry) LeafData(idx uint64) []byte {
 		}
 	})
 	return b.BytesOrPanic()
+}
+
+// extensionsLen is the size in bytes of the serialized CTExtensions field added by addExtensions,
+// including its length prefix.
+//
+// This is constant as it only ever contains a single fixed-width leaf_index extension:
+// 2 bytes CTExtensions length + 1 byte extension_type + 2 bytes extension_data length + 5 bytes uint40 LeafIndex.
+const extensionsLen = 2 + 1 + 2 + 5
+
+// SerializedLen returns the size in bytes of the data returned by LeafData.
+//
+// The size does not depend on the index assigned to the entry, so this can be used to check
+// the size of an entry before it has been sequenced. Unlike LeafData, this does not
+// serialize the entry and so is cheap to call and is safe to use with entries whose fields are
+// too large to be serialized.
+//
+// This MUST be kept in sync with LeafData.
+func (c Entry) SerializedLen() uint {
+	l := uint64(8 /* timestamp */ + 2 /* entry_type */)
+	if c.IsPrecert {
+		l += uint64(len(c.IssuerKeyHash))
+	}
+	l += 3 + uint64(len(c.Certificate)) // uint24 length prefixed certificate / TBS
+	l += extensionsLen
+	if c.IsPrecert {
+		l += 3 + uint64(len(c.Precertificate)) // uint24 length prefixed precertificate
+	}
+	l += 2 + sha256.Size*uint64(len(c.FingerprintsChain)) // uint16 length prefixed fingerprints
+	if l > math.MaxUint {
+		return math.MaxUint
+	}
+	return uint(l)
 }
 
 // MerkleTreeLeaf returns a RFC 6962 MerkleTreeLeaf.

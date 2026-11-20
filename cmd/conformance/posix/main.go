@@ -20,6 +20,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -133,6 +134,11 @@ func main() {
 		}
 		idx, err := appender.Add(r.Context(), tessera.NewEntry(b))()
 		if err != nil {
+			if errors.Is(err, tessera.ErrEntryTooLarge) {
+				w.WriteHeader(http.StatusRequestEntityTooLarge)
+				_, _ = w.Write([]byte(err.Error()))
+				return
+			}
 			w.WriteHeader(http.StatusInternalServerError)
 			_, _ = w.Write([]byte(err.Error()))
 			return

@@ -18,6 +18,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"fmt"
+	"sync"
 
 	"github.com/transparency-dev/merkle/rfc6962"
 	"github.com/transparency-dev/tessera/api/layout"
@@ -25,9 +26,16 @@ import (
 	"golang.org/x/crypto/cryptobyte"
 )
 
-// ctEntrySizeLimit is the maximum permitted serialized entry size when Tessera is configured for static-ct logs.
-// Note that storage implementations MAY impose a lower limit due to infrastructure limitations.
-const ctEntrySizeLimit = 256 << 10
+const (
+	// ctEntrySizeLimit is the maximum permitted serialized entry size when Tessera is configured for static-ct logs.
+	// Note that storage implementations MAY impose a lower limit due to infrastructure limitations.
+	ctEntrySizeLimit = 256 << 10
+
+	// ctMaxChainLen is the maximum permitted number of certificate fingerprints in the entry.
+	// Note that CT logs using this implementation can (and probably should) impose their own lower limit on entries they
+	// attempt to log.
+	ctMaxChainLen = 64
+)
 
 // NewCertificateTransparencyAppender returns a function which knows how to add a CT-specific entry type to the log.
 //
@@ -36,9 +44,12 @@ const ctEntrySizeLimit = 256 << 10
 // a) embodies some techniques which are not considered to be best practice (it does this to retain backawards-compatibility with RFC6962)
 // b) is not compatible with the https://c2sp.org/tlog-tiles API which we _very strongly_ encourage you to use instead.
 //
-// Users of this MUST NOT call `Add` on the underlying Appender directly.
+// Users of this MUST NOT call `Add` on the underlying Appender directly, and the Appender MUST have been
+// constructed with [AppendOptions.WithCTLayout].
 //
 // Returns a future, which resolves to the assigned index in the log, or an error.
+// Entries whose serialized size or chain length exceeds the limits for static-ct logs are rejected
+// with an error wrapping ErrEntryTooLarge.
 func NewCertificateTransparencyAppender(a *Appender) func(context.Context, *ctonly.Entry) IndexFuture {
 	return func(ctx context.Context, e *ctonly.Entry) IndexFuture {
 		return a.Add(ctx, convertCTEntry(e))
@@ -49,11 +60,17 @@ func NewCertificateTransparencyAppender(a *Appender) func(context.Context, *cton
 //
 // This MUST NOT be used for any other purpose.
 func convertCTEntry(e *ctonly.Entry) *Entry {
+	entry := *e
 	r := &Entry{}
-	r.internal.Identity = e.Identity()
+	r.internal.Size = entry.SerializedLen()
+	if l := len(entry.FingerprintsChain); l > ctMaxChainLen {
+		r.err = fmt.Errorf("%w: too many chain fingerprints (%d > %d)", ErrEntryTooLarge, l, ctMaxChainLen)
+		return r
+	}
+	r.identity = sync.OnceValue(entry.Identity)
 	r.marshalForBundle = func(idx uint64) []byte {
-		r.internal.LeafHash = e.MerkleLeafHash(idx)
-		r.internal.Data = e.LeafData(idx)
+		r.internal.LeafHash = entry.MerkleLeafHash(idx)
+		r.internal.Data = entry.LeafData(idx)
 		return r.internal.Data
 	}
 

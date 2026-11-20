@@ -178,7 +178,58 @@ func TestMaxEntrySize(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			_, err := add(t.Context(), NewEntry(make([]byte, test.size)))()
 			if gotErr := err != nil; gotErr != test.wantErr {
-				t.Fatalf("Got err %q, want err? %T", err, test.wantErr)
+				t.Fatalf("Got err %q, want err? %t", err, test.wantErr)
+			}
+			if test.wantErr && !errors.Is(err, ErrEntryTooLarge) {
+				t.Fatalf("Got err %q, want error wrapping ErrEntryTooLarge", err)
+			}
+		})
+	}
+}
+
+func TestStatsDecoratorSampling(t *testing.T) {
+	for _, test := range []struct {
+		desc       string
+		idx        Index
+		err        error
+		wantSample bool
+	}{
+		{
+			desc:       "new entry is sampled",
+			idx:        Index{Index: 42},
+			wantSample: true,
+		}, {
+			desc:       "duplicate entry is not sampled",
+			idx:        Index{Index: 42, IsDup: true},
+			wantSample: false,
+		}, {
+			desc:       "entry too large error is not sampled",
+			err:        fmt.Errorf("%w: too big", ErrEntryTooLarge),
+			wantSample: false,
+		}, {
+			desc:       "pushback error is not sampled",
+			err:        ErrPushbackIntegration,
+			wantSample: false,
+		}, {
+			desc:       "other error is not sampled",
+			err:        errors.New("boom"),
+			wantSample: false,
+		},
+	} {
+		t.Run(test.desc, func(t *testing.T) {
+			sd := &integrationStats{}
+			add := sd.statsDecorator(func(_ context.Context, _ *Entry) IndexFuture {
+				return func() (Index, error) {
+					return test.idx, test.err
+				}
+			})
+			_, err := add(t.Context(), NewEntry([]byte("hello")))()
+			if !errors.Is(err, test.err) {
+				t.Fatalf("Got err %v, want %v", err, test.err)
+			}
+			gotSample := sd.indexSample.Load() != nil
+			if gotSample != test.wantSample {
+				t.Errorf("indexSample set = %t, want %t", gotSample, test.wantSample)
 			}
 		})
 	}

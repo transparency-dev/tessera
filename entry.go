@@ -17,6 +17,7 @@ package tessera
 
 import (
 	"encoding/binary"
+	"sync"
 
 	"github.com/transparency-dev/merkle/rfc6962"
 )
@@ -29,20 +30,42 @@ type Entry struct {
 	// by forcing use of the API to set these values to safe values.
 	internal struct {
 		Data     []byte
+		Size     uint
 		Identity []byte
 		LeafHash []byte
 		Index    *uint64
 	}
+
+	// identity lazily computes and caches the entry's antispam identity hash.
+	identity func() []byte
+
+	// err, if non-nil, records an entry-specific validation error (e.g. CT chain length limit)
+	// to be returned by the appender before the entry is processed by antispam or storage.
+	err error
 
 	// marshalForBundle knows how to convert this entry's Data into a marshalled bundle entry.
 	marshalForBundle func(index uint64) []byte
 }
 
 // Data returns the raw entry bytes which will form the entry in the log.
+//
+// Note that for entry types whose serialised form depends on their assigned index (such as Static CT),
+// Data will return nil until MarshalBundleData has been called during sequencing. Callers that need
+// the entry's byte size prior to sequencing should use Size instead.
 func (e Entry) Data() []byte { return e.internal.Data }
 
-// Identity returns an identity which may be used to de-duplicate entries and they are being added to the log.
-func (e Entry) Identity() []byte { return e.internal.Identity }
+// Size returns the size in bytes of the entry's data.
+//
+// Unlike len(e.Data()), this is populated before the entry has been sequenced for all entry types.
+func (e Entry) Size() uint { return e.internal.Size }
+
+// Identity returns an identity which may be used to de-duplicate entries as they are being added to the log.
+func (e Entry) Identity() []byte {
+	if e.identity != nil {
+		return e.identity()
+	}
+	return e.internal.Identity
+}
 
 // LeafHash is the Merkle leaf hash which will be used for this entry in the log.
 // Note that in almost all cases, this should be the RFC6962 definition of a leaf hash.
@@ -65,8 +88,10 @@ func (e *Entry) MarshalBundleData(index uint64) []byte {
 func NewEntry(data []byte) *Entry {
 	e := &Entry{}
 	e.internal.Data = data
-	h := identityHash(e.internal.Data)
-	e.internal.Identity = h[:]
+	e.internal.Size = uint(len(data))
+	e.identity = sync.OnceValue(func() []byte {
+		return identityHash(e.internal.Data)
+	})
 	e.internal.LeafHash = rfc6962.DefaultHasher.HashLeaf(e.internal.Data)
 	// By default we will marshal ourselves into a bundle using the mechanism described
 	// by https://c2sp.org/tlog-tiles:

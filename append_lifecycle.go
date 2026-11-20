@@ -334,13 +334,18 @@ func NewAppender(ctx context.Context, d Driver, opts *AppendOptions) (*Appender,
 	return a, t.Shutdown, r, nil
 }
 
-// entrySizeLimitDecorator wraps a delegate AddFn with logic which will return an error if
-// it is called with an entry larger than the provided max size.
+// entrySizeLimitDecorator wraps a delegate AddFn with logic which will return an error wrapping
+// ErrEntryTooLarge if it is called with an entry that failed validation or is larger than the provided max size.
 func entrySizeLimitDecorator(d AddFn, maxSize uint) AddFn {
 	return func(ctx context.Context, entry *Entry) IndexFuture {
-		if sz := uint(len(entry.Data())); sz > maxSize {
+		if entry.err != nil {
 			return func() (Index, error) {
-				return Index{}, fmt.Errorf("entry data too large (%d > %d)", sz, maxSize)
+				return Index{}, entry.err
+			}
+		}
+		if sz := entry.Size(); sz > maxSize {
+			return func() (Index, error) {
+				return Index{}, fmt.Errorf("%w: entry data (%d > %d)", ErrEntryTooLarge, sz, maxSize)
 			}
 		}
 		return d(ctx, entry)
@@ -478,6 +483,8 @@ func (i *integrationStats) statsDecorator(delegate AddFn) AddFn {
 					attr = append(attr, attribute.String("tessera.pushback", "integration"))
 				case errors.Is(err, ErrPushback):
 					attr = append(attr, attribute.String("tessera.pushback", "other"))
+				case errors.Is(err, ErrEntryTooLarge):
+					attr = append(attr, attribute.String("tessera.error.type", "entry_too_large"))
 				default:
 					// If it's not a pushback, just flag that it's an errored request to avoid high cardinality of attribute values.
 					// TODO(al): We might want to bucket errors into OTel status codes in the future, though.
@@ -491,7 +498,7 @@ func (i *integrationStats) statsDecorator(delegate AddFn) AddFn {
 			d := time.Since(start)
 			appenderAddHistogram.Record(ctx, d.Milliseconds(), metric.WithAttributes(attr...))
 
-			if !idx.IsDup {
+			if err == nil && !idx.IsDup {
 				i.sample(idx.Index)
 			}
 

@@ -377,9 +377,9 @@ func (a *Appender) Add(ctx context.Context, e *tessera.Entry) tessera.IndexFutur
 	defer span.End()
 
 	// Reject entries which are too large to fit in the Seq table even as a single-entry batch.
-	if size := len(e.Data()); size > defaultSeqTableMaxBatchByteSize {
+	if size := e.Size(); size > defaultSeqTableMaxBatchByteSize {
 		return func() (tessera.Index, error) {
-			return tessera.Index{}, fmt.Errorf("entry size %d exceeds maximum allowed %d", size, defaultSeqTableMaxBatchByteSize)
+			return tessera.Index{}, fmt.Errorf("%w: entry size %d exceeds maximum allowed %d", tessera.ErrEntryTooLarge, size, defaultSeqTableMaxBatchByteSize)
 		}
 	}
 
