@@ -609,6 +609,10 @@ func (s *Storage) MigrationWriter(ctx context.Context, opts *tessera.MigrationOp
 		sequencer:    seq,
 		logStore:     logStore,
 	}
+	logStore.integratedSize = m.IntegratedSize
+	// Migrations don't assign indices (they come from the source log), so the next index is the
+	// integrated size.
+	logStore.nextIndex = m.IntegratedSize
 
 	return m, logStore, nil
 }
