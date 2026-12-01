@@ -157,6 +157,9 @@ type MirrorTarget struct {
 }
 
 // NewMirrorTarget instantiates a new MirrorTarget for the given driver and options.
+//
+// Once ctx is done, the driver releases what it opened for the MirrorTarget, such as database
+// connections, so the MirrorTarget must not be used after that.
 func NewMirrorTarget(ctx context.Context, d Driver, opts *MirrorOptions) (*MirrorTarget, error) {
 	type mirrorLifecycle interface {
 		MirrorWriter(context.Context, *MirrorOptions) (MirrorWriter, LogReader, error)
