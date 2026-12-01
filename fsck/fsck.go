@@ -124,13 +124,13 @@ func (f *Fsck) Check(ctx context.Context) error {
 		eg.Go(f.fsckTree.resourceCheckWorker(ctx))
 	}
 
-	// Whatever happens while producing work, we must stop the workers and wait for them before returning.
-	produceErr := f.produce(ctx, cp)
-	if produceErr != nil && ctx.Err() == nil {
-		// The producer failed on its own account (rather than being told to stop), so tell the workers to give up.
+	// Whatever happens while streaming bundles, we must stop the workers and wait for them before returning.
+	streamErr := f.streamBundles(ctx, cp)
+	if streamErr != nil && ctx.Err() == nil {
+		// Bundle streaming failed on its own account (rather than being told to stop), so tell the workers to give up.
 		cancel()
 		_ = eg.Wait()
-		return produceErr
+		return streamErr
 	}
 	// Signal that there will be no more resource checking jobs coming so workers can exit when the channel is drained.
 	close(f.fsckTree.expectedResources)
@@ -139,9 +139,9 @@ func (f *Fsck) Check(ctx context.Context) error {
 	if err := eg.Wait(); err != nil {
 		return fmt.Errorf("failed: %v", err)
 	}
-	if produceErr != nil {
+	if streamErr != nil {
 		// Stopped by the caller cancelling the context, rather than by a worker failure.
-		return produceErr
+		return streamErr
 	}
 
 	// Finally, check that the claimed root hash matches what we calculated.
@@ -158,10 +158,10 @@ func (f *Fsck) Check(ctx context.Context) error {
 	return nil
 }
 
-// produce streams the log's entry bundles, deriving the expected tile resources and queueing them for the workers.
+// streamBundles streams the log's entry bundles, deriving the expected tile resources and queueing them for the workers.
 //
 // It returns early with an error if ctx is cancelled, which may be because a worker has failed.
-func (f *Fsck) produce(ctx context.Context, cp *log.Checkpoint) error {
+func (f *Fsck) streamBundles(ctx context.Context, cp *log.Checkpoint) error {
 	trackBundle := func(ctx context.Context, idx uint64, p uint8) ([]byte, error) {
 		f.fsckTree.rangeTracker.Update(-1, idx, Fetching)
 		r, err := f.fetcher.ReadEntryBundle(ctx, idx, p)
