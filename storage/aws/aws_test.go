@@ -559,6 +559,111 @@ func makeTile(t *testing.T, size uint64) *api.HashTile {
 	return r
 }
 
+// TestAppendAfterMigration checks that a migration leaves the next index at the tree size, and that
+// an appender started on a migrated log gives the first new entry the index after the migrated
+// entries, even if the migration left the next index behind.
+func TestAppendAfterMigration(t *testing.T) {
+	ctx := t.Context()
+	if canSkipMySQLTest(t, ctx) {
+		slog.WarnContext(ctx, "MySQL not available, skipping", slog.String("name", t.Name()))
+		t.Skip("MySQL not available, skipping test")
+	}
+	mustDropTables(t, ctx)
+	objs := newMemObjStore()
+	seq, err := newMySQLSequencer(ctx, *mySQLURI, 1000, 0, 0)
+	if err != nil {
+		t.Fatalf("newMySQLSequencer: %v", err)
+	}
+
+	// Migrate a log of 10 entries.
+	const size = 10
+	m := &MigrationStorage{
+		dbPool:       seq.dbPool,
+		bundleHasher: defaultMerkleLeafHasher,
+		sequencer:    seq,
+		logStore:     &logResourceStore{objStore: objs, entriesPath: layout.EntriesPath},
+	}
+	if err := m.SetEntryBundle(ctx, 0, size, makeBundle(t, 0, size)); err != nil {
+		t.Fatalf("SetEntryBundle: %v", err)
+	}
+	mctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	if _, err := m.AwaitIntegration(mctx, size); err != nil {
+		t.Fatalf("AwaitIntegration: %v", err)
+	}
+	if got, err := seq.nextIndex(ctx); err != nil || got != size {
+		t.Fatalf("nextIndex after migration: got (%d, %v), want %d", got, err, size)
+	}
+	// Migrations before raiseNextIndex left the next index at 0.
+	if _, err := seq.dbPool.ExecContext(ctx, "UPDATE SeqCoord SET next = 0 WHERE id = 0"); err != nil {
+		t.Fatalf("reset SeqCoord.next: %v", err)
+	}
+
+	// Then switch to appending.
+	sk, _ := mustGenerateKeys(t)
+	opts := tessera.NewAppendOptions().WithCheckpointSigner(sk).WithCheckpointInterval(minCheckpointInterval)
+	a, _, err := (&Storage{}).newAppender(ctx, objs, seq, opts)
+	if err != nil {
+		t.Fatalf("newAppender: %v", err)
+	}
+	if i, err := a.Add(ctx, tessera.NewEntry([]byte("appended")))(); err != nil || i.Index != size {
+		t.Fatalf("Add: got (%d, %v), want index %d", i.Index, err, size)
+	}
+}
+
+// TestRaiseNextIndex checks that raiseNextIndex leaves alone a next index that is ahead of the tree,
+// as it is while sequenced entries await integration, raises one that is behind and returns the new
+// size, and doesn't wait for IntCoord, which integration locks while it writes tiles and bundles.
+func TestRaiseNextIndex(t *testing.T) {
+	ctx := t.Context()
+	if canSkipMySQLTest(t, ctx) {
+		slog.WarnContext(ctx, "MySQL not available, skipping", slog.String("name", t.Name()))
+		t.Skip("MySQL not available, skipping test")
+	}
+	mustDropTables(t, ctx)
+	seq, err := newMySQLSequencer(ctx, *mySQLURI, 1000, 0, 0)
+	if err != nil {
+		t.Fatalf("newMySQLSequencer: %v", err)
+	}
+	defer func() { _ = seq.close() }()
+
+	if err := seq.assignEntries(ctx, []*tessera.Entry{tessera.NewEntry([]byte("pending"))}); err != nil {
+		t.Fatalf("assignEntries: %v", err)
+	}
+	if got, err := seq.raiseNextIndex(ctx); err != nil || got != 0 {
+		t.Fatalf("raiseNextIndex with next ahead: got (%d, %v), want (0, nil)", got, err)
+	}
+	if got, err := seq.nextIndex(ctx); err != nil || got != 1 {
+		t.Fatalf("nextIndex: got (%d, %v), want 1", got, err)
+	}
+
+	if _, err := seq.dbPool.ExecContext(ctx, "UPDATE IntCoord SET seq = ? WHERE id = ?", 5, 0); err != nil {
+		t.Fatalf("set IntCoord.seq: %v", err)
+	}
+	if got, err := seq.raiseNextIndex(ctx); err != nil || got != 5 {
+		t.Fatalf("raiseNextIndex with next behind: got (%d, %v), want (5, nil)", got, err)
+	}
+	if got, err := seq.nextIndex(ctx); err != nil || got != 5 {
+		t.Fatalf("nextIndex: got (%d, %v), want 5", got, err)
+	}
+
+	// Lock IntCoord as consumeEntries does.
+	tx, err := seq.dbPool.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("BeginTx: %v", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	var size uint64
+	if err := tx.QueryRowContext(ctx, "SELECT seq FROM IntCoord WHERE id = ? FOR UPDATE", 0).Scan(&size); err != nil {
+		t.Fatalf("lock IntCoord: %v", err)
+	}
+	rctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if got, err := seq.raiseNextIndex(rctx); err != nil || got != 0 {
+		t.Fatalf("raiseNextIndex with IntCoord locked: got (%d, %v), want (0, nil)", got, err)
+	}
+}
+
 func TestTileRoundtrip(t *testing.T) {
 	ctx := context.Background()
 	m := newMemObjStore()
