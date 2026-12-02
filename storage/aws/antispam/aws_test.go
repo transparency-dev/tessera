@@ -253,29 +253,46 @@ func TestAntispamClose(t *testing.T) {
 // TestNewAntispamClosesPoolOnFailure checks that NewAntispam closes the pool it opened when it
 // fails, as there is then nothing the caller could close.
 func TestNewAntispamClosesPoolOnFailure(t *testing.T) {
-	before := openPools()
+	before := goroutines()
 	for range 3 {
 		if _, err := NewAntispam(t.Context(), "root:root@tcp(127.0.0.1:1)/tessera", AntispamOpts{}); err == nil {
 			t.Fatal("NewAntispam succeeded with nothing listening")
 		}
 	}
 	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
-		got := openPools()
-		if got == before {
+		got := openPools(before)
+		if got == 0 {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("%d pools open after 3 failures, want %d", got, before)
+			t.Fatalf("%d pools left open after 3 failures, want 0", got)
 		}
 	}
 }
 
-// openPools returns the number of open database/sql pools: each runs a connectionOpener goroutine.
-func openPools() int {
+// openPools returns the number of database/sql pools opened since before was taken that are still
+// open: each runs a connectionOpener goroutine.
+func openPools(before map[string]string) int {
+	n := 0
+	for id, stack := range goroutines() {
+		if _, ok := before[id]; !ok && strings.Contains(stack, "database/sql.(*DB).connectionOpener(") {
+			n++
+		}
+	}
+	return n
+}
+
+// goroutines returns the stack of each running goroutine, by goroutine ID. A new goroutine never
+// gets an ID that was used before, so one whose ID isn't in an earlier result started after it.
+func goroutines() map[string]string {
 	buf := make([]byte, 1<<20)
 	for {
 		if n := runtime.Stack(buf, true); n < len(buf) {
-			return strings.Count(string(buf[:n]), "database/sql.(*DB).connectionOpener(")
+			stacks := map[string]string{}
+			for _, stack := range strings.Split(string(buf[:n]), "\n\n") {
+				stacks[strings.Fields(stack)[1]] = stack // "goroutine <ID> [<state>]:"
+			}
+			return stacks
 		}
 		buf = make([]byte, 2*len(buf))
 	}
