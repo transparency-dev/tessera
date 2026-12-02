@@ -26,7 +26,7 @@ require (
 	github.com/muesli/termenv v0.16.0
 	github.com/rivo/tview v0.42.0
 	github.com/transparency-dev/formats v0.1.2-0.20261013130728-340a9e55b2b7
-	github.com/transparency-dev/merkle v0.0.3-0.20260727102338-4491f478b7dc
+	github.com/transparency-dev/merkle v0.0.3-0.20261202192759-29b90f24a06d
 	github.com/transparency-dev/witness v0.0.0-20261106144408-e6069588e865
 	go.opentelemetry.io/contrib/detectors/aws/ec2/v2 v2.6.0
 	go.opentelemetry.io/contrib/detectors/aws/ecs v1.47.0
