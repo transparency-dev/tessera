@@ -248,7 +248,7 @@ func TestAntispamFollowerErrorBeforeStream(t *testing.T) {
 // same process, and stops the antispam's goroutines and Badger's.
 func TestAntispamClose(t *testing.T) {
 	dir := t.TempDir()
-	before := antispamGoroutines()
+	before := goroutines()
 	for i := range 3 {
 		as, err := NewAntispam(t.Context(), dir, AntispamOpts{CompactionInterval: time.Millisecond})
 		if err != nil {
@@ -260,30 +260,39 @@ func TestAntispamClose(t *testing.T) {
 		}
 	}
 	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
-		got := antispamGoroutines()
-		if got == before {
+		got := antispamGoroutines(before)
+		if got == 0 {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("%d antispam and Badger goroutines running after Close, want %d", got, before)
+			t.Fatalf("%d antispam and Badger goroutines running after Close, want 0", got)
 		}
 	}
 }
 
-// antispamGoroutines returns the number of goroutines started by NewAntispam, or running in
-// Badger and its cache.
-func antispamGoroutines() int {
+// antispamGoroutines returns the number of goroutines started since before was taken that
+// NewAntispam started, or that are running in Badger and its cache.
+func antispamGoroutines(before map[string]string) int {
+	n := 0
+	for id, stack := range goroutines() {
+		if _, ok := before[id]; !ok && (strings.Contains(stack, "github.com/dgraph-io/") || strings.Contains(stack, "storage/posix/antispam.NewAntispam")) {
+			n++
+		}
+	}
+	return n
+}
+
+// goroutines returns the stack of each running goroutine, by goroutine ID. A new goroutine never
+// gets an ID that was used before, so one whose ID isn't in an earlier result started after it.
+func goroutines() map[string]string {
 	buf := make([]byte, 1<<20)
 	for {
-		n := runtime.Stack(buf, true)
-		if n < len(buf) {
-			count := 0
-			for _, g := range strings.Split(string(buf[:n]), "\n\n") {
-				if strings.Contains(g, "github.com/dgraph-io/") || strings.Contains(g, "storage/posix/antispam.NewAntispam") {
-					count++
-				}
+		if n := runtime.Stack(buf, true); n < len(buf) {
+			stacks := map[string]string{}
+			for _, stack := range strings.Split(string(buf[:n]), "\n\n") {
+				stacks[strings.Fields(stack)[1]] = stack // "goroutine <ID> [<state>]:"
 			}
-			return count
+			return stacks
 		}
 		buf = make([]byte, 2*len(buf))
 	}
