@@ -153,7 +153,7 @@ func verifiersFromFlags(ctx context.Context) []note.Verifier {
 			slog.ErrorContext(ctx, "Failed to read verifier", slog.String("pubkey", pk), slog.Any("error", err))
 			os.Exit(1)
 		}
-		v, err := f_note.NewVerifier(string(b))
+		v, err := f_note.NewVerifier(strings.TrimSpace(string(b)))
 		if err != nil {
 			slog.ErrorContext(ctx, "Invalid verifier", slog.String("pubkey", pk), slog.Any("error", err))
 			os.Exit(1)
