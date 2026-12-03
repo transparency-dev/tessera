@@ -4,22 +4,32 @@ on:
   pull_request:
     branches:
       - main
+    paths:
+      - '**.go'
+      - 'go.mod'
+      - 'go.sum'
+      - '.github/workflows/benchmark-go-pr.yml'
 
 permissions:
   contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   benchmark:
     name: Performance regression check
     runs-on: ubuntu-latest
-    permissions:
-      # allow posting comments to pull request
-      pull-requests: write
+    timeout-minutes: 15
+    env:
+      BASE_SHA: ${{ github.event.pull_request.base.sha }}
 
     steps:
-      - name: Fetch Repo
+      - name: Fetch repo
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Install Go
@@ -27,17 +37,8 @@ jobs:
         with:
           go-version-file: go.mod
 
-      - name: Run benchmark
-        run: set -o pipefail; go test ./... -benchmem -run=^$ -bench . | tee output.txt
+      - name: Install benchstat
+        run: go install golang.org/x/perf/cmd/benchstat@v0.0.0-20261117185222-4febdb082b2c
 
-      - name: Store benchmark result
-        uses: benchmark-action/github-action-benchmark@4322e5726e6334590d251fc4f92bec0efafc45dc # v1.22.2
-        with:
-          tool: 'go'
-          output-file-path: output.txt
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-          auto-push: false
-          alert-threshold: "150%"
-          fail-on-alert: false # Don't make red crosses on the PR, it's almost certainly a false positive currently
-          comment-on-alert: true # notify on PR if alert triggers
-          summary-always: true # always comment on PRs to leave job summary
+      - name: Run benchmarks and check for regressions
+        run: go run ./internal/benchcheck -base="$BASE_SHA"
