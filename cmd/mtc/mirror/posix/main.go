@@ -25,6 +25,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	fnote "github.com/transparency-dev/formats/note"
@@ -213,7 +214,7 @@ func mustCreateCosigner(ctx context.Context, path string) fnote.SubtreeSigner {
 		slog.ErrorContext(ctx, "Failed to read cosigner key", slog.String("path", path), slog.Any("error", err))
 		os.Exit(1)
 	}
-	s, err := fnote.NewMLDSASigner(string(r))
+	s, err := fnote.NewMLDSASigner(strings.TrimSpace(string(r)))
 	if err != nil {
 		slog.ErrorContext(ctx, "Failed to create cosigner", slog.String("path", path), slog.Any("error", err))
 		os.Exit(1)
