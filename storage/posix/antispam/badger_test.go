@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -214,6 +215,9 @@ func TestAntispamPushbackRecovers(t *testing.T) {
 	}
 }
 
+// TestAntispamFollowerErrorBeforeStream checks that the follower copes with an error before it has
+// started streaming entries: it must not panic, must retry once per tick rather than spin, and must
+// return once its context is cancelled.
 func TestAntispamFollowerErrorBeforeStream(t *testing.T) {
 	as, err := NewAntispam(t.Context(), t.TempDir(), AntispamOpts{})
 	if err != nil {
@@ -236,12 +240,27 @@ func TestAntispamFollowerErrorBeforeStream(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 
-	go f.Follow(ctx, mockLR)
+	start := time.Now()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		f.Follow(ctx, mockLR)
+	}()
 
 	// Wait for the ticker (1s) and some execution time.
 	time.Sleep(1500 * time.Millisecond)
 
 	cancel()
+	// The follower should try once per tick, not spin on the error, and return once its context is done.
+	elapsed := time.Since(start)
+	if got, want := mockLR.calls.Load(), int64(elapsed/time.Second)+1; got > want {
+		t.Errorf("IntegratedSize called %d times in %v, want at most %d", got, elapsed, want)
+	}
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Follow still running 5s after its context was cancelled")
+	}
 }
 
 // TestAntispamClose checks that Close releases the database, so it can be opened again in the
@@ -300,9 +319,11 @@ func goroutines() map[string]string {
 
 type failingLogReader struct {
 	tessera.LogReader
+	calls atomic.Int64
 }
 
 func (f *failingLogReader) IntegratedSize(ctx context.Context) (uint64, error) {
+	f.calls.Add(1)
 	return 0, fmt.Errorf("injected error")
 }
 
