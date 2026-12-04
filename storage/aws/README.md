@@ -30,6 +30,26 @@ The transactional storage is implemented with Aurora MySQL, and uses a schema wi
    * `GCCoord`: This table is used to coordinate garbage collection of partial tiles and entry bundles which
                have been made obsolete by the continued growth of the log.
 
+### Binary logging
+
+`Seq` is a queue: each batch is inserted when it's sequenced and deleted once it's integrated, so the table
+stays small. But if MySQL's binary log is on, with its default row-based format and full row images, it records
+every entry's data twice: in the insert and in the delete. It then grows by about 2.1 times the size of 1 KiB
+entries (2.1 GB per million), by a larger multiple for smaller entries, and by more again when batches aren't
+full, as on a quiet log. Self-managed MySQL keeps binary logs for 30 days by default.
+
+Aurora MySQL has binary logging off by default. RDS for MySQL has it on whenever automated backups are, but
+purges binary logs from the instance as soon as it can unless `binlog retention hours` is set. Where binary logs
+are kept, consider:
+   * A shorter retention period: `binlog retention hours` on Aurora and RDS, `binlog_expire_logs_seconds` on
+     self-managed MySQL. Keep it long enough for replicas and change data capture to catch up, and for any
+     recovery that replays the binary log.
+   * `binlog_row_image=MINIMAL`, which logs only the key of a deleted row. That roughly halves the growth on a
+     busy log. Check first that nothing reading the binary log needs full row images: AWS DMS and Debezium do.
+   * Turning binary logging off, if nothing replicates from the database or reads its binary log, and recovery
+     doesn't rely on it. Aurora's point-in-time recovery doesn't. On RDS for MySQL, turning it off means turning
+     off automated backups.
+
 ## Life of a leaf
 
 1. Leaves are submitted by the binary built using Tessera via a call the storage's `Add` func.
