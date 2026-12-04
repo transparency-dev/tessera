@@ -753,16 +753,21 @@ func (o *AppendOptions) WithOrigin(origin string) *AppendOptions {
 	return o
 }
 
-// WithAntispam configures the appender to use the antispam mechanism to reduce the number of duplicates which
-// can be added to the log.
+// WithAntispam configures the appender to use Tessera's best-effort antispam mechanism to reduce
+// duplicate entries added to the log. It does not guarantee strict uniqueness.
 //
-// As a starting point, the minimum size of the of in-memory cache should be set to the configured PushbackThreshold
-// of the provided antispam implementation, multiplied by the number of concurrent front-end instances which
-// are accepting write-traffic. Data stored in the in-memory cache is relatively small (32 bytes hash, 8 bytes index),
-// so we recommend erring on the larger side as there is little downside to over-sizing the cache; consider using
-// the DefaultAntispamInMemorySize as the value here.
+// It configures an in-memory LRU cache of size inMemEntries (which must be > 0) in front of the
+// optional persistent antispam implementation as (which may be nil to use in-memory deduplication only).
 //
-// For more details on how the antispam mechanism works, including tuning guidance, see docs/design/antispam.md.
+// When using a persistent antispam implementation, inMemEntries should be large enough to cover the
+// window between an entry being added and being populated into persistent antispam storage (i.e. at
+// least the integration pushback limit configured via [AppendOptions.WithPushback] plus the persistent
+// implementation's PushbackThreshold). Per-entry memory usage is modest (a 32-byte hash, an index
+// future, and cache overhead), so erring on the larger side is recommended; consider using
+// [DefaultAntispamInMemorySize].
+//
+// For more details on how the antispam mechanism works, including tuning guidance, see
+// https://github.com/transparency-dev/tessera/blob/main/docs/design/antispam.md.
 func (o *AppendOptions) WithAntispam(inMemEntries uint, as Antispam) *AppendOptions {
 	o.addDecorators = append(o.addDecorators, newInMemoryDedup(inMemEntries))
 	if as != nil {
