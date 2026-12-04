@@ -286,6 +286,39 @@ func TestAppenderClosesSequencer(t *testing.T) {
 	}
 }
 
+// TestMigrationWriterClosesSequencer checks that a MigrationWriter closes its sequencer's pool
+// once its context is done.
+func TestMigrationWriterClosesSequencer(t *testing.T) {
+	ctx := t.Context()
+	if canSkipMySQLTest(t, ctx) {
+		slog.WarnContext(ctx, "MySQL not available, skipping", slog.String("name", t.Name()))
+		t.Skip("MySQL not available, skipping test")
+	}
+	mustDropTables(t, ctx)
+
+	mctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	s := &Storage{cfg: Config{DSN: *mySQLURI, SDKConfig: &aws.Config{}, S3Options: func(*s3.Options) {}}}
+	mw, _, err := s.MigrationWriter(mctx, tessera.NewMigrationOptions())
+	if err != nil {
+		t.Fatalf("MigrationWriter: %v", err)
+	}
+	pool := mw.(*MigrationStorage).dbPool
+	if err := pool.PingContext(ctx); err != nil {
+		t.Fatalf("Ping before the context is done: %v", err)
+	}
+	cancel()
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		err := pool.PingContext(ctx)
+		if err != nil && strings.Contains(err.Error(), "database is closed") {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the MigrationWriter's pool is still open: Ping returns %v", err)
+		}
+	}
+}
+
 // openPools returns the number of database/sql pools opened since before was taken that are still
 // open: each runs a connectionOpener goroutine.
 func openPools(before map[string]string) int {
