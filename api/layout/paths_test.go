@@ -219,6 +219,20 @@ func TestParseTileLevelIndexPartial(t *testing.T) {
 		},
 		{
 			pathLevel: "0",
+			pathIndex: "000",
+			wantLevel: 0,
+			wantIndex: 0,
+			wantP:     0,
+		},
+		{
+			pathLevel: "10",
+			pathIndex: "x001/x000/000",
+			wantLevel: 10,
+			wantIndex: 1000000,
+			wantP:     0,
+		},
+		{
+			pathLevel: "0",
 			pathIndex: "x001/x234/067.p/",
 			wantErr:   true,
 		},
@@ -290,6 +304,31 @@ func TestParseTileLevelIndexPartial(t *testing.T) {
 		{
 			pathLevel: "63",
 			pathIndex: "x999/x999/x999/x999/x999/x999/999.p/255",
+			wantErr:   true,
+		},
+		{
+			pathLevel: "00",
+			pathIndex: "000",
+			wantErr:   true,
+		},
+		{
+			pathLevel: "063",
+			pathIndex: "000",
+			wantErr:   true,
+		},
+		{
+			pathLevel: "0",
+			pathIndex: "x000/000",
+			wantErr:   true,
+		},
+		{
+			pathLevel: "0",
+			pathIndex: "x000/x001/x234/067",
+			wantErr:   true,
+		},
+		{
+			pathLevel: "0",
+			pathIndex: "000.p/05",
 			wantErr:   true,
 		},
 	} {
