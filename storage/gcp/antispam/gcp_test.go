@@ -17,6 +17,7 @@ package gcp
 import (
 	"context"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"os"
 	"testing"
@@ -30,6 +31,7 @@ import (
 	"cloud.google.com/go/spanner/spannertest"
 	"github.com/transparency-dev/tessera"
 	"github.com/transparency-dev/tessera/api"
+	storage "github.com/transparency-dev/tessera/storage/internal"
 	"github.com/transparency-dev/tessera/testonly"
 )
 
@@ -246,6 +248,29 @@ func TestAntispamClose(t *testing.T) {
 			t.Errorf("read with the caller's client after Close: %v, want it still open", err)
 		}
 	})
+}
+
+// TestAntispamLookupLifetime checks that dedup lookups keep working after the
+// context passed to NewAntispam is done, and stop after Close.
+func TestAntispamLookupLifetime(t *testing.T) {
+	const db = "projects/p/instances/i/databases/d"
+	closeDB := newSpannerDB(t)
+	defer closeDB()
+	setupCtx, cancel := context.WithCancel(t.Context())
+	as, err := NewAntispam(setupCtx, db, AntispamOpts{})
+	if err != nil {
+		t.Fatalf("NewAntispam: %v", err)
+	}
+	cancel()
+	if idx, err := as.index(t.Context(), testIDHash([]byte("one"))); idx != nil || err != nil {
+		t.Fatalf("index after setup ctx done: got %v, %v, want nil, nil", idx, err)
+	}
+	if err := as.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if _, err := as.index(t.Context(), testIDHash([]byte("one"))); !errors.Is(err, storage.ErrLookupClosed) {
+		t.Errorf("index after Close: got %v, want ErrLookupClosed", err)
+	}
 }
 
 func TestAntispamPushbackRecovers(t *testing.T) {
