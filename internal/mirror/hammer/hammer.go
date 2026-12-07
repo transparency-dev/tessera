@@ -210,6 +210,9 @@ func main() {
 	} else {
 		<-ctx.Done()
 	}
+	// Stop the run if the UI was closed, and let the analyser log what it still holds.
+	cancel()
+	ha.Wait()
 	os.Exit(exitCode)
 }
 

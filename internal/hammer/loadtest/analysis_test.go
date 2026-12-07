@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"strings"
 	"sync"
@@ -91,6 +92,39 @@ func TestHammerAnalyser_ReportsEveryError(t *testing.T) {
 		}
 	}
 	t.Fatalf("want both errors reported, got:\n%s", out.String())
+}
+
+// TestHammerAnalyser_ReportsHeldErrorsOnStop checks that the analyser logs the
+// errors and pushbacks it holds when it stops, and passes only errors other
+// than pushbacks to OnError.
+func TestHammerAnalyser_ReportsHeldErrorsOnStop(t *testing.T) {
+	var out lockedBuffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&out, nil)))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	ha := NewHammerAnalyser(func() uint64 { return 0 })
+	onError := make(chan error, 1)
+	ha.OnError = func(err error) { onError <- err }
+	ha.Run(ctx)
+	ha.ErrChan <- fmt.Errorf("pushback: %w", ErrRetry)
+	ha.ErrChan <- errors.New("an error")
+	select {
+	case err := <-onError:
+		if err.Error() != "an error" {
+			t.Errorf("OnError got %q, want %q", err, "an error")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("OnError wasn't called")
+	}
+
+	cancel()
+	ha.Wait()
+	if s := out.String(); !strings.Contains(s, "received pushback") || !strings.Contains(s, "an error") {
+		t.Errorf("want the pushback and the error reported, got:\n%s", s)
+	}
 }
 
 // lockedBuffer is a bytes.Buffer which is safe for concurrent use.
