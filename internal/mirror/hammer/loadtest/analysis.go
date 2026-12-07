@@ -17,6 +17,7 @@ package loadtest
 import (
 	"context"
 	"errors"
+	"sync"
 	"time"
 
 	"log/slog"
@@ -44,11 +45,25 @@ type HammerAnalyser struct {
 
 	QueueTime       *movingaverage.ConcurrentMovingAverage
 	IntegrationTime *movingaverage.ConcurrentMovingAverage
+
+	// OnError, if not nil, is called with each error the analyser receives,
+	// except pushback (ErrRetry). It is called from the analyser's goroutine
+	// and must not block. Set it before calling Run.
+	OnError func(error)
+
+	wg sync.WaitGroup
 }
 
+// Run starts the analyser, which stops when ctx is done.
 func (a *HammerAnalyser) Run(ctx context.Context) {
-	go a.updateStatsLoop(ctx)
-	go a.errorLoop(ctx)
+	a.wg.Go(func() { a.updateStatsLoop(ctx) })
+	a.wg.Go(func() { a.errorLoop(ctx) })
+}
+
+// Wait waits for the analyser to stop once the context passed to Run is done.
+// By the time it returns, the analyser has logged every error it received.
+func (a *HammerAnalyser) Wait() {
+	a.wg.Wait()
 }
 
 func (a *HammerAnalyser) updateStatsLoop(ctx context.Context) {
@@ -112,29 +127,36 @@ func (a *HammerAnalyser) errorLoop(ctx context.Context) {
 	pbCount := 0
 	lastErr := ""
 	lastErrCount := 0
+	report := func() {
+		if pbCount > 0 {
+			slog.WarnContext(ctx, "received pushback from log", slog.Int("requests", pbCount))
+			pbCount = 0
+		}
+		if lastErrCount > 0 {
+			slog.WarnContext(ctx, "errors", slog.Int("count", lastErrCount), slog.String("lasterror", lastErr))
+			lastErrCount = 0
+		}
+	}
 	for {
 		select {
 		case <-ctx.Done(): //context cancelled
+			report()
 			return
 		case <-tick.C:
-			if pbCount > 0 {
-				slog.WarnContext(ctx, "received pushback from log", slog.Int("requests", pbCount))
-				pbCount = 0
-			}
-			if lastErrCount > 0 {
-				slog.WarnContext(ctx, "errors", slog.Int("count", lastErrCount), slog.String("lasterror", lastErr))
-				lastErrCount = 0
-			}
+			report()
 		case err := <-a.ErrChan:
 			if errors.Is(err, ErrRetry) {
 				pbCount++
 				continue
 			}
+			if a.OnError != nil {
+				a.OnError(err)
+			}
 			es := err.Error()
 			if es != lastErr && lastErrCount > 0 {
 				slog.WarnContext(ctx, "errors", slog.Int("count", lastErrCount), slog.String("lasterror", lastErr))
 				lastErr = es
-				lastErrCount = 0
+				lastErrCount = 1 // this error
 				continue
 			}
 			lastErr = es

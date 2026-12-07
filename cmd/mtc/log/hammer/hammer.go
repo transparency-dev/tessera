@@ -75,6 +75,7 @@ var (
 
 	leafWriteGoal = flag.Int64("leaf_write_goal", 0, "Exit after writing this number of leaves, or 0 to keep going indefinitely")
 	maxRunTime    = flag.Duration("max_runtime", 0, "Fail after this amount of time has passed, or 0 to keep going indefinitely")
+	exitOnError   = flag.Bool("exit_on_error", false, "Fail on the first read or write error, other than pushback from the log")
 
 	showUI = flag.Bool("show_ui", true, "Set to false to disable the text-based UI")
 
@@ -114,7 +115,7 @@ func main() {
 		*bearerTokenWrite = *bearerToken
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancelCause(context.Background())
 
 	logSigV, err := note.NewVerifierForCosignatureV1(*logPubKey)
 	if err != nil {
@@ -144,6 +145,9 @@ func main() {
 	}
 
 	ha := loadtest.NewHammerAnalyser(func() uint64 { return tracker.Latest().Size })
+	if *exitOnError {
+		ha.OnError = cancel
+	}
 	ha.Run(ctx)
 
 	gen := newLeafGenerator(tracker.Latest().Size, *caID, *certLifetime)
@@ -156,7 +160,6 @@ func main() {
 	}
 	hammer := loadtest.NewHammer(tracker, r.ReadEntryBundle, w, gen, ha.SeqLeafChan, ha.ErrChan, opts)
 
-	exitCode := 0
 	if *leafWriteGoal > 0 {
 		go func() {
 			startTime := time.Now()
@@ -171,7 +174,7 @@ func main() {
 					if tracker.Latest().Size >= goal {
 						elapsed := time.Since(startTime)
 						slog.InfoContext(ctx, "Reached tree size goal; exiting", slog.Uint64("size", goal), slog.Duration("elapsed", elapsed))
-						cancel()
+						cancel(nil)
 						return
 					}
 				}
@@ -187,8 +190,7 @@ func main() {
 					return
 				case <-time.After(*maxRunTime):
 					slog.InfoContext(ctx, "Max runtime reached; exiting")
-					exitCode = 1
-					cancel()
+					cancel(fmt.Errorf("max runtime of %v reached", *maxRunTime))
 					return
 				}
 			}
@@ -202,7 +204,13 @@ func main() {
 	} else {
 		<-ctx.Done()
 	}
-	os.Exit(exitCode)
+	// Stop the run if the UI was closed, and let the analyser log what it still holds.
+	cancel(nil)
+	ha.Wait()
+	if err := context.Cause(ctx); err != context.Canceled {
+		slog.ErrorContext(ctx, "Exiting with an error", slog.Any("error", err))
+		os.Exit(1)
+	}
 }
 
 // newLeafGenerator returns a function that generates values to append to an MTC log.
