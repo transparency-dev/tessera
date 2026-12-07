@@ -350,8 +350,6 @@ func (f *follower) Follow(followCtx context.Context, lr tessera.LogReader) {
 						}
 						switch {
 						case followFrom > logSize:
-							// Since we've got a stale view, there could be more work to do - loop and check without sleeping.
-							moreWork = true
 							return fmt.Errorf("followFrom %d > size %d", followFrom, logSize)
 						case followFrom == logSize:
 							// We're caught up, so unblock pushback and go back to sleep
@@ -449,7 +447,9 @@ func (f *follower) Follow(followCtx context.Context, lr tessera.LogReader) {
 					next = nil
 					stop = nil
 				}
-				continue
+				// Go back to waiting for the next tick, or for followCtx to be done, rather than
+				// retrying at once, which would spin on an error that persists.
+				break
 			}
 			curEntries = nil
 		}
