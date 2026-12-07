@@ -18,6 +18,9 @@ import (
 	"context"
 	"crypto/sha256"
 	"fmt"
+	"runtime"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -212,6 +215,9 @@ func TestAntispamPushbackRecovers(t *testing.T) {
 	}
 }
 
+// TestAntispamFollowerErrorBeforeStream checks that the follower copes with an error before it has
+// started streaming entries: it must not panic, must retry once per tick rather than spin, and must
+// return once its context is cancelled.
 func TestAntispamFollowerErrorBeforeStream(t *testing.T) {
 	as, err := NewAntispam(t.Context(), t.TempDir(), AntispamOpts{})
 	if err != nil {
@@ -234,19 +240,90 @@ func TestAntispamFollowerErrorBeforeStream(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 
-	go f.Follow(ctx, mockLR)
+	start := time.Now()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		f.Follow(ctx, mockLR)
+	}()
 
 	// Wait for the ticker (1s) and some execution time.
 	time.Sleep(1500 * time.Millisecond)
 
 	cancel()
+	// The follower should try once per tick, not spin on the error, and return once its context is done.
+	elapsed := time.Since(start)
+	if got, want := mockLR.calls.Load(), int64(elapsed/time.Second)+1; got > want {
+		t.Errorf("IntegratedSize called %d times in %v, want at most %d", got, elapsed, want)
+	}
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Follow still running 5s after its context was cancelled")
+	}
+}
+
+// TestAntispamClose checks that Close releases the database, so it can be opened again in the
+// same process, and stops the antispam's goroutines and Badger's.
+func TestAntispamClose(t *testing.T) {
+	dir := t.TempDir()
+	before := goroutines()
+	for i := range 3 {
+		as, err := NewAntispam(t.Context(), dir, AntispamOpts{CompactionInterval: time.Millisecond})
+		if err != nil {
+			t.Fatalf("NewAntispam, opening %d: %v", i+1, err)
+		}
+		time.Sleep(10 * time.Millisecond) // let compaction run
+		if err := as.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+	}
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		got := antispamGoroutines(before)
+		if got == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%d antispam and Badger goroutines running after Close, want 0", got)
+		}
+	}
+}
+
+// antispamGoroutines returns the number of goroutines started since before was taken that
+// NewAntispam started, or that are running in Badger and its cache.
+func antispamGoroutines(before map[string]string) int {
+	n := 0
+	for id, stack := range goroutines() {
+		if _, ok := before[id]; !ok && (strings.Contains(stack, "github.com/dgraph-io/") || strings.Contains(stack, "storage/posix/antispam.NewAntispam")) {
+			n++
+		}
+	}
+	return n
+}
+
+// goroutines returns the stack of each running goroutine, by goroutine ID. A new goroutine never
+// gets an ID that was used before, so one whose ID isn't in an earlier result started after it.
+func goroutines() map[string]string {
+	buf := make([]byte, 1<<20)
+	for {
+		if n := runtime.Stack(buf, true); n < len(buf) {
+			stacks := map[string]string{}
+			for _, stack := range strings.Split(string(buf[:n]), "\n\n") {
+				stacks[strings.Fields(stack)[1]] = stack // "goroutine <ID> [<state>]:"
+			}
+			return stacks
+		}
+		buf = make([]byte, 2*len(buf))
+	}
 }
 
 type failingLogReader struct {
 	tessera.LogReader
+	calls atomic.Int64
 }
 
 func (f *failingLogReader) IntegratedSize(ctx context.Context) (uint64, error) {
+	f.calls.Add(1)
 	return 0, fmt.Errorf("injected error")
 }
 
