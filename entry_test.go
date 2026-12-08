@@ -36,3 +36,64 @@ func TestEntryMarshalBundleDelegates(t *testing.T) {
 		t.Fatalf("Got %q, want %q", got, want)
 	}
 }
+
+func TestEntrySize(t *testing.T) {
+	for _, test := range []struct {
+		desc string
+		data []byte
+	}{
+		{
+			desc: "nil",
+			data: nil,
+		}, {
+			desc: "empty",
+			data: []byte{},
+		}, {
+			desc: "non-empty",
+			data: []byte("hello tessera"),
+		}, {
+			desc: "large",
+			data: make([]byte, 64<<10),
+		},
+	} {
+		t.Run(test.desc, func(t *testing.T) {
+			e := NewEntry(test.data)
+			if got, want := e.Size(), uint(len(test.data)); got != want {
+				t.Errorf("Size() = %d, want %d", got, want)
+			}
+		})
+	}
+}
+
+func TestEntryIdentity(t *testing.T) {
+	for _, test := range []struct {
+		desc  string
+		entry *Entry
+		want  []byte
+	}{
+		{
+			desc:  "zero value",
+			entry: &Entry{},
+			want:  nil,
+		}, {
+			desc:  "empty",
+			entry: NewEntry(nil),
+			want:  identityHash(nil),
+		}, {
+			desc:  "non-empty",
+			entry: NewEntry([]byte("hello tessera")),
+			want:  identityHash([]byte("hello tessera")),
+		},
+	} {
+		t.Run(test.desc, func(t *testing.T) {
+			got := test.entry.Identity()
+			if !bytes.Equal(got, test.want) {
+				t.Errorf("Identity() = %x, want %x", got, test.want)
+			}
+			// Calling Identity a second time should return the same cached value.
+			if got2 := test.entry.Identity(); !bytes.Equal(got2, got) {
+				t.Errorf("second Identity() = %x, want %x", got2, got)
+			}
+		})
+	}
+}

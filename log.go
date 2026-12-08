@@ -39,6 +39,16 @@ var (
 	// when an entry cannot be accepted because there are too many "in-flight" add requests - i.e. entries
 	// with sequence numbers assigned, but which are not yet integrated into the log.
 	ErrPushbackIntegration = fmt.Errorf("integration %w", ErrPushback)
+	// ErrEntryTooLarge is returned when an entry cannot be accepted because it exceeds the size or
+	// length limits permitted by the log (e.g. entry byte size or CT certificate chain length). It
+	// will be wrapped with further detail about the limits involved.
+	//
+	// Unlike ErrPushback this is not a transient condition, the same entry will never be accepted.
+	// Personalities encountering this error should reject the request in an appropriate manner (e.g. for
+	// HTTP services, return a 4xx status such as 413).
+	//
+	// Personalities should check for this error using `errors.Is(e, ErrEntryTooLarge)`.
+	ErrEntryTooLarge = errors.New("entry too large")
 )
 
 // Driver is the implementation-specific parts of Tessera. No methods are on here as this is not for public use.

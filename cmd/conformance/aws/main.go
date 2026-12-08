@@ -126,9 +126,14 @@ func main() {
 
 		idx, err := appender.Add(r.Context(), tessera.NewEntry(b))()
 		if err != nil {
-			if errors.Is(err, tessera.ErrPushback) {
+			switch {
+			case errors.Is(err, tessera.ErrPushback):
 				w.Header().Add("Retry-After", "1")
 				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			case errors.Is(err, tessera.ErrEntryTooLarge):
+				w.WriteHeader(http.StatusRequestEntityTooLarge)
+				_, _ = w.Write([]byte(err.Error()))
 				return
 			}
 			w.WriteHeader(http.StatusInternalServerError)
