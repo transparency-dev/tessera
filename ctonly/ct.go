@@ -108,16 +108,22 @@ const extensionsLen = 2 + 1 + 2 + 5
 //
 // This MUST be kept in sync with LeafData.
 func (c Entry) SerializedLen() uint {
-	l := uint64(8 /* timestamp */ + 2 /* entry_type */)
+	var l uint64
 	if c.IsPrecert {
-		l += uint64(len(c.IssuerKeyHash))
+		l = 8 /* timestamp */ +
+			2 /* entry_type */ +
+			uint64(len(c.IssuerKeyHash)) +
+			3 + uint64(len(c.Certificate)) /* uint24 length prefixed TBS */ +
+			extensionsLen +
+			3 + uint64(len(c.Precertificate)) /* uint24 length prefixed precertificate */ +
+			2 + sha256.Size*uint64(len(c.FingerprintsChain)) /* uint16 length prefixed fingerprints */
+	} else {
+		l = 8 /* timestamp */ +
+			2 /* entry_type */ +
+			3 + uint64(len(c.Certificate)) /* uint24 length prefixed certificate */ +
+			extensionsLen +
+			2 + sha256.Size*uint64(len(c.FingerprintsChain)) /* uint16 length prefixed fingerprints */
 	}
-	l += 3 + uint64(len(c.Certificate)) // uint24 length prefixed certificate / TBS
-	l += extensionsLen
-	if c.IsPrecert {
-		l += 3 + uint64(len(c.Precertificate)) // uint24 length prefixed precertificate
-	}
-	l += 2 + sha256.Size*uint64(len(c.FingerprintsChain)) // uint16 length prefixed fingerprints
 	if l > math.MaxUint {
 		return math.MaxUint
 	}
