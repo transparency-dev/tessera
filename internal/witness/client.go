@@ -449,6 +449,10 @@ func witnessErrorStatus(err error) string {
 		return "bad_request"
 	case errors.Is(err, witness.ErrNotImplemented):
 		return "not_implemented"
+	case errors.Is(err, context.Canceled):
+		return "canceled"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "deadline_exceeded"
 	default:
 		return "unknown_error"
 	}
