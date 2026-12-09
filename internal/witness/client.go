@@ -223,7 +223,11 @@ func (wg *WitnessGateway) CosignCheckpoint(ctx context.Context, cp []byte, cpSiz
 				defer waitGroup.Done()
 				sig, err := w.update(ctx, cp, cpSize, pf.ConsistencyProof)
 				if err != nil {
-					slog.ErrorContext(ctx, "WitnessGateway: failed to update witness", slog.String("url", w.url), slog.Any("error", err))
+					if errors.Is(err, context.Canceled) {
+						slog.DebugContext(ctx, "WitnessGateway: witness update canceled", slog.String("url", w.url), slog.Any("error", err))
+					} else {
+						slog.ErrorContext(ctx, "WitnessGateway: failed to update witness", slog.String("url", w.url), slog.Any("error", err))
+					}
 					return err
 				}
 				cpWithSig := append(slices.Clone(body), sig...)
@@ -331,6 +335,11 @@ func (w *witnessClient) update(ctx context.Context, cp []byte, cpSize uint64, fe
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
+	// backoff.Retry always makes at least one attempt, so don't start one once ctx is done.
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
 	const maxUpdateRetries = 3
 	// Set InitialInterval low so that we handle catching up after StatusConflict/ErrCheckpointStale quickly.
 	// But ramp up quickly to avoid DoSing witnesses.
@@ -354,7 +363,7 @@ func (w *witnessClient) update(ctx context.Context, cp []byte, cpSize uint64, fe
 			if w.oldSize > 0 {
 				proof, err = fetchProof(ctx, w.oldSize, cpSize)
 				if err != nil {
-					return nil, fmt.Errorf("fetchProof: %v", err)
+					return nil, fmt.Errorf("fetchProof: %w", err)
 				}
 			}
 

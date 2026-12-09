@@ -664,6 +664,111 @@ func TestWitnessGatewayLateUpdate(t *testing.T) {
 	}
 }
 
+func TestWitnessGatewayContextCancellation(t *testing.T) {
+	const logSignedCheckpointSize = 9
+	logSignedCheckpoint, _ := loadCheckpoint(t, logSignedCheckpointSize)
+
+	wit1Verifier, err := f_note.NewVerifierForCosignatureV1(wit1Vkey)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name           string
+		cancelInFlight bool
+		preCancel      bool
+		timeout        time.Duration
+		wantCalls      int32
+		wantLogLevel   slog.Level
+		wantLogMsg     string
+	}{
+		{
+			name:           "in-flight cancel",
+			cancelInFlight: true,
+			wantCalls:      1,
+			wantLogLevel:   slog.LevelDebug,
+			wantLogMsg:     "WitnessGateway: witness update canceled",
+		},
+		{
+			name:         "pre-canceled context",
+			preCancel:    true,
+			wantCalls:    0,
+			wantLogLevel: slog.LevelDebug,
+			wantLogMsg:   "WitnessGateway: witness update canceled",
+		},
+		{
+			name:         "deadline exceeded",
+			timeout:      100 * time.Millisecond,
+			wantCalls:    1,
+			wantLogLevel: slog.LevelError,
+			wantLogMsg:   "WitnessGateway: failed to update witness",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var (
+				ctx    context.Context
+				cancel context.CancelFunc
+			)
+			if tc.timeout > 0 {
+				ctx, cancel = context.WithTimeout(t.Context(), tc.timeout)
+			} else {
+				ctx, cancel = context.WithCancel(t.Context())
+			}
+			defer cancel()
+			if tc.preCancel {
+				cancel()
+			}
+
+			var calls atomic.Int32
+			release := make(chan struct{})
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				if tc.cancelInFlight {
+					cancel()
+				}
+				<-release
+			}))
+			defer ts.Close()
+			defer close(release)
+
+			logs := &logRecorder{}
+			old := slog.Default()
+			slog.SetDefault(slog.New(logs))
+			t.Cleanup(func() { slog.SetDefault(old) })
+
+			g, err := witness.NewGateway(t.Context(), witness.Options{
+				HTTPClient: ts.Client(),
+				Witnesses:  []witness.Witness{{URL: mustURL(t, ts.URL), Verifiers: []note.Verifier{wit1Verifier}}},
+				FetchTiles: testLogTileFetcher,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if _, n := collectSigs(t, g.CosignCheckpoint(ctx, logSignedCheckpoint, logSignedCheckpointSize)); n != 0 {
+				t.Fatalf("got %d sigs, want 0", n)
+			}
+
+			if got := calls.Load(); got != tc.wantCalls {
+				t.Errorf("HTTP calls = %d, want %d", got, tc.wantCalls)
+			}
+
+			var gotExpectedLog bool
+			for _, r := range logs.get() {
+				if tc.wantLogLevel < slog.LevelError && r.Level >= slog.LevelError {
+					t.Errorf("unexpected error log: %+v", r)
+				}
+				if r.Level == tc.wantLogLevel && r.Message == tc.wantLogMsg {
+					gotExpectedLog = true
+				}
+			}
+			if !gotExpectedLog {
+				t.Errorf("expected log (%v, %q), got %+v", tc.wantLogLevel, tc.wantLogMsg, logs.get())
+			}
+		})
+	}
+}
+
 func loadCheckpoint(t *testing.T, size int) (signed []byte, unsigned string) {
 	t.Helper()
 	path := fmt.Sprintf("../../testdata/log/checkpoint.%d", size)
