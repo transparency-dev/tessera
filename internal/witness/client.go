@@ -37,6 +37,7 @@ import (
 	"github.com/transparency-dev/tessera/client"
 	"github.com/transparency-dev/tessera/internal/otel"
 	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/trace"
 	"golang.org/x/mod/sumdb/note"
@@ -218,16 +219,17 @@ func (wg *WitnessGateway) CosignCheckpoint(ctx context.Context, cp []byte, cpSiz
 	for _, w := range wg.witnesses {
 		waitGroup.Add(1)
 		go func() {
+			defer waitGroup.Done()
 			_ = otel.TraceErr(ctx, "tessera.witnessgateway.CosignCheckpoint.update", tracer, func(ctx context.Context, span trace.Span) error {
 				span.SetAttributes(attribute.String("url", w.url))
-				defer waitGroup.Done()
 				sig, err := w.update(ctx, cp, cpSize, pf.ConsistencyProof)
 				if err != nil {
 					if errors.Is(err, context.Canceled) {
 						slog.DebugContext(ctx, "WitnessGateway: witness update canceled", slog.String("url", w.url), slog.Any("error", err))
-					} else {
-						slog.ErrorContext(ctx, "WitnessGateway: failed to update witness", slog.String("url", w.url), slog.Any("error", err))
+						span.AddEvent("canceled")
+						return nil
 					}
+					slog.ErrorContext(ctx, "WitnessGateway: failed to update witness", slog.String("url", w.url), slog.Any("error", err))
 					return err
 				}
 				cpWithSig := append(slices.Clone(body), sig...)
@@ -349,62 +351,72 @@ func (w *witnessClient) update(ctx context.Context, cp []byte, cpSize uint64, fe
 		Multiplier:      5,
 	}
 
-	return otel.Trace(ctx, "tessera.witness.update", tracer, func(ctx context.Context, span trace.Span) ([]byte, error) {
-		witNames := names(w.verifiers)
-		nameAttr := witnessNameKey.String(strings.Join(witNames, ","))
+	ctx, span := tracer.Start(ctx, "tessera.witness.update")
+	defer span.End()
 
-		// doUpdate implements a single attempt at updating the witness.
-		// Used in the backoff.Retry() call below.
-		doUpdate := func() ([]byte, error) {
-			var (
-				proof [][]byte
-				err   error
-			)
-			if w.oldSize > 0 {
-				proof, err = fetchProof(ctx, w.oldSize, cpSize)
-				if err != nil {
-					return nil, fmt.Errorf("fetchProof: %w", err)
-				}
-			}
+	witNames := names(w.verifiers)
+	nameAttr := witnessNameKey.String(strings.Join(witNames, ","))
 
-			start := time.Now()
-			witnessClientReqsTotal.Add(ctx, 1, metric.WithAttributes(nameAttr))
-			sigs, actualSize, err := w.client.Update(ctx, w.oldSize, cp, proof)
+	// doUpdate implements a single attempt at updating the witness.
+	// Used in the backoff.Retry() call below.
+	doUpdate := func() ([]byte, error) {
+		var (
+			proof [][]byte
+			err   error
+		)
+		if w.oldSize > 0 {
+			proof, err = fetchProof(ctx, w.oldSize, cpSize)
 			if err != nil {
-				statusAttr := witnessStatusKey.String(witnessErrorStatus(err))
-				witnessClientRespsTotal.Add(ctx, 1, metric.WithAttributes(nameAttr, statusAttr))
-
-				switch {
-				case errors.Is(err, witness.ErrCheckpointStale):
-					if actualSize > cpSize {
-						// This should _never_ happen - the witness somehow knows about a checkpoint larger than we have.
-						return nil, backoff.Permanent(fmt.Errorf("witness at %q replied with x.tlog.size %d, larger than log size %d", w.url, actualSize, cpSize))
-					}
-					slog.InfoContext(ctx, "Retrying stale checkpoint", slog.String("url", w.url), slog.Uint64("actualSize", actualSize), slog.Uint64("cpSize", cpSize))
-					w.oldSize = actualSize
-					// Don't mark as permanent so that the backoff will retry.
-					return nil, err
-				case errors.Is(err, witness.ErrRootMismatch):
-					// This is a non-retryable error, the log is broken.
-					return nil, backoff.Permanent(err)
-				}
-				// To keep behaviour the same as it was previously, we won't retry for any other type of error.
-				return nil, backoff.Permanent(err)
+				return nil, fmt.Errorf("fetchProof: %w", err)
 			}
-			d := time.Since(start)
-			statusAttr := witnessStatusKey.String("success")
-			witnessClientRespsTotal.Add(ctx, 1, metric.WithAttributes(nameAttr, statusAttr))
-			witnessClientReqHistogram.Record(ctx, d.Milliseconds(), metric.WithAttributes(nameAttr, statusAttr))
-			w.oldSize = cpSize
-			return sigs, nil
 		}
 
-		// Try the update with back-off.
-		return backoff.Retry(ctx, doUpdate,
-			backoff.WithMaxTries(maxUpdateRetries),
-			backoff.WithBackOff(retryBackoff),
-		)
-	})
+		start := time.Now()
+		witnessClientReqsTotal.Add(ctx, 1, metric.WithAttributes(nameAttr))
+		sigs, actualSize, err := w.client.Update(ctx, w.oldSize, cp, proof)
+		if err != nil {
+			statusAttr := witnessStatusKey.String(witnessErrorStatus(err))
+			witnessClientRespsTotal.Add(ctx, 1, metric.WithAttributes(nameAttr, statusAttr))
+
+			switch {
+			case errors.Is(err, witness.ErrCheckpointStale):
+				if actualSize > cpSize {
+					// This should _never_ happen - the witness somehow knows about a checkpoint larger than we have.
+					return nil, backoff.Permanent(fmt.Errorf("witness at %q replied with x.tlog.size %d, larger than log size %d", w.url, actualSize, cpSize))
+				}
+				slog.InfoContext(ctx, "Retrying stale checkpoint", slog.String("url", w.url), slog.Uint64("actualSize", actualSize), slog.Uint64("cpSize", cpSize))
+				w.oldSize = actualSize
+				// Don't mark as permanent so that the backoff will retry.
+				return nil, err
+			case errors.Is(err, witness.ErrRootMismatch):
+				// This is a non-retryable error, the log is broken.
+				return nil, backoff.Permanent(err)
+			}
+			// To keep behaviour the same as it was previously, we won't retry for any other type of error.
+			return nil, backoff.Permanent(err)
+		}
+		d := time.Since(start)
+		statusAttr := witnessStatusKey.String("success")
+		witnessClientRespsTotal.Add(ctx, 1, metric.WithAttributes(nameAttr, statusAttr))
+		witnessClientReqHistogram.Record(ctx, d.Milliseconds(), metric.WithAttributes(nameAttr, statusAttr))
+		w.oldSize = cpSize
+		return sigs, nil
+	}
+
+	// Try the update with back-off.
+	sigs, err := backoff.Retry(ctx, doUpdate,
+		backoff.WithMaxTries(maxUpdateRetries),
+		backoff.WithBackOff(retryBackoff),
+	)
+	if err != nil {
+		if errors.Is(err, context.Canceled) {
+			span.AddEvent("canceled")
+		} else {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}
+	return sigs, err
 }
 
 // witnessErrorStatus returns a string representation of the given witness error, for use in metrics.
