@@ -139,23 +139,103 @@ func TestMkdirAllSymlink(t *testing.T) {
 	if err := os.Symlink(realDir, dirLink); err != nil {
 		t.Fatalf("Symlink(dir): %v", err)
 	}
+	relDirLink := filepath.Join(base, "rel_dir_link")
+	if err := os.Symlink("real_dir", relDirLink); err != nil {
+		t.Fatalf("Symlink(rel dir): %v", err)
+	}
+
+	realFile := filepath.Join(base, "real_file")
+	if err := os.WriteFile(realFile, []byte("x"), 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	fileLink := filepath.Join(base, "file_link")
+	if err := os.Symlink(realFile, fileLink); err != nil {
+		t.Fatalf("Symlink(file): %v", err)
+	}
 
 	danglingLink := filepath.Join(base, "dangling_link")
 	if err := os.Symlink(filepath.Join(base, "missing"), danglingLink); err != nil {
 		t.Fatalf("Symlink(dangling): %v", err)
 	}
 
-	target := filepath.Join(dirLink, "mylog", ".state")
-	if err := mkdirAll(target, dirPerm); err != nil {
-		t.Fatalf("mkdirAll(%q) unexpected error: %v", target, err)
-	}
-	if fi, err := os.Stat(target); err != nil || !fi.IsDir() {
-		t.Fatalf("Stat(%q): fi=%v, err=%v; want directory", target, fi, err)
+	loopLink := filepath.Join(base, "loop_link")
+	if err := os.Symlink(loopLink, loopLink); err != nil {
+		t.Fatalf("Symlink(loop): %v", err)
 	}
 
-	if err := mkdirAll(danglingLink, dirPerm); err == nil {
-		t.Fatalf("mkdirAll(%q) = nil, want error for dangling symlink", danglingLink)
-	} else if errors.Is(err, os.ErrExist) {
-		t.Fatalf("mkdirAll(%q) error = %v; must not wrap os.ErrExist", danglingLink, err)
+	for _, tc := range []struct {
+		name    string
+		path    string
+		wantErr bool
+	}{
+		{
+			name: "nested dirs under symlinked ancestor",
+			path: filepath.Join(dirLink, "mylog", ".state"),
+		},
+		{
+			name: "nested dirs under relative symlinked ancestor",
+			path: filepath.Join(relDirLink, "relog", ".state"),
+		},
+		{
+			name: "existing symlink to directory",
+			path: dirLink,
+		},
+		{
+			name: "existing symlink to directory with trailing slash",
+			path: dirLink + string(filepath.Separator),
+		},
+		{
+			name:    "symlink to file",
+			path:    fileLink,
+			wantErr: true,
+		},
+		{
+			name:    "subdir under symlink to file",
+			path:    filepath.Join(fileLink, "sub"),
+			wantErr: true,
+		},
+		{
+			name:    "dangling symlink",
+			path:    danglingLink,
+			wantErr: true,
+		},
+		{
+			name:    "subdir under dangling symlink",
+			path:    filepath.Join(danglingLink, "sub"),
+			wantErr: true,
+		},
+		{
+			name:    "symlink loop",
+			path:    loopLink,
+			wantErr: true,
+		},
+		{
+			name:    "subdir under symlink loop",
+			path:    filepath.Join(loopLink, "sub"),
+			wantErr: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := mkdirAll(tc.path, dirPerm)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("mkdirAll(%q) = nil, want error", tc.path)
+				}
+				if errors.Is(err, os.ErrExist) {
+					t.Fatalf("mkdirAll(%q) error = %v; must not wrap os.ErrExist", tc.path, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("mkdirAll(%q) unexpected error: %v", tc.path, err)
+			}
+			fi, err := os.Stat(tc.path)
+			if err != nil {
+				t.Fatalf("Stat(%q): %v", tc.path, err)
+			}
+			if !fi.IsDir() {
+				t.Fatalf("%q is not a directory", tc.path)
+			}
+		})
 	}
 }
