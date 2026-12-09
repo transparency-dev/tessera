@@ -17,7 +17,9 @@ package posix
 import (
 	"bytes"
 	"context"
+	"errors"
 	"os"
+	"path/filepath"
 	"reflect"
 	"testing"
 	"time"
@@ -126,4 +128,34 @@ func TestStorage(t *testing.T) {
 	}
 }
 
+func TestMkdirAllSymlink(t *testing.T) {
+	base := t.TempDir()
 
+	realDir := filepath.Join(base, "real_dir")
+	if err := os.Mkdir(realDir, 0o755); err != nil {
+		t.Fatalf("Mkdir: %v", err)
+	}
+	dirLink := filepath.Join(base, "dir_link")
+	if err := os.Symlink(realDir, dirLink); err != nil {
+		t.Fatalf("Symlink(dir): %v", err)
+	}
+
+	danglingLink := filepath.Join(base, "dangling_link")
+	if err := os.Symlink(filepath.Join(base, "missing"), danglingLink); err != nil {
+		t.Fatalf("Symlink(dangling): %v", err)
+	}
+
+	target := filepath.Join(dirLink, "mylog", ".state")
+	if err := mkdirAll(target, dirPerm); err != nil {
+		t.Fatalf("mkdirAll(%q) unexpected error: %v", target, err)
+	}
+	if fi, err := os.Stat(target); err != nil || !fi.IsDir() {
+		t.Fatalf("Stat(%q): fi=%v, err=%v; want directory", target, fi, err)
+	}
+
+	if err := mkdirAll(danglingLink, dirPerm); err == nil {
+		t.Fatalf("mkdirAll(%q) = nil, want error for dangling symlink", danglingLink)
+	} else if errors.Is(err, os.ErrExist) {
+		t.Fatalf("mkdirAll(%q) error = %v; must not wrap os.ErrExist", danglingLink, err)
+	}
+}
