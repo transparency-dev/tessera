@@ -72,14 +72,13 @@ func mkdirAll(name string, perm os.FileMode) error {
 
 	// Finally, check and create the dir if necessary.
 	dir := filepath.Dir(name)
-	di, err := os.Lstat(name)
+	di, err := os.Stat(name)
 	switch {
 	case errors.Is(err, syscall.ENOENT):
 		// We'll see an ENOENT if there's a problem with a non-existent path element, so
 		// we'll recurse and create the parent directory if necessary.
-		// Don't return an error if someone else managed to get in and create the directory before us, though.
 		if dir != "" {
-			if err := mkdirAll(dir, perm); err != nil && !errors.Is(err, os.ErrExist) {
+			if err := mkdirAll(dir, perm); err != nil {
 				return err
 			}
 		}
@@ -91,14 +90,26 @@ func mkdirAll(name string, perm os.FileMode) error {
 			// We'll see ErrNotExist if the final entry in the requested path doesn't exist,
 			// so we simply attempt to create it in here.
 			//
-			// Ignore ErrExist as that just means someone else raced us and got there first.
-			if err := os.Mkdir(name, perm); err != nil && !errors.Is(err, os.ErrExist) {
+			// Ignore ErrExist only if name now resolves to a directory (e.g. a concurrent
+			// creator won the race). Never wrap os.ErrExist out of mkdirAll, as callers
+			// like createIdempotent and writeBundle treat os.ErrExist as a target-file collision.
+			if err := os.Mkdir(name, perm); err != nil {
+				if errors.Is(err, os.ErrExist) {
+					fi, statErr := os.Stat(name)
+					if statErr == nil && fi.IsDir() {
+						return nil
+					}
+					if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
+						return fmt.Errorf("stat %q: %w", name, statErr)
+					}
+					return fmt.Errorf("%s is not a directory", name)
+				}
 				return fmt.Errorf("%q: %w", name, err)
 			}
 			return nil
 		})
 	case err != nil:
-		return fmt.Errorf("lstat %q: %w", name, err)
+		return fmt.Errorf("stat %q: %w", name, err)
 	case !di.IsDir():
 		return fmt.Errorf("%s is not a directory", name)
 	default:
