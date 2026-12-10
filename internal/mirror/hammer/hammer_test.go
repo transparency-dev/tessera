@@ -15,6 +15,8 @@
 package main
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 )
 
@@ -32,6 +34,25 @@ func TestLeafGenerator(t *testing.T) {
 	for range 256 {
 		if !vs[string(gD())] {
 			t.Error("Expected duplicate")
+		}
+	}
+}
+
+// TestGetKeyFile checks that getKeyFile drops a trailing newline, which newer versions of formats
+// refuse in a key.
+func TestGetKeyFile(t *testing.T) {
+	const key = "example.com/log+0a4c5192+AVSpKlvBSOVfw68Lrz1kW0KWgKhpv2FPNWL/qIuqGgaD"
+	path := filepath.Join(t.TempDir(), "key")
+	for _, contents := range []string{key, key + "\n", key + "\r\n"} {
+		if err := os.WriteFile(path, []byte(contents), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		got, err := getKeyFile(path)
+		if err != nil {
+			t.Fatalf("getKeyFile(%q): %v", contents, err)
+		}
+		if got != key {
+			t.Errorf("getKeyFile with contents %q = %q, want %q", contents, got, key)
 		}
 	}
 }
