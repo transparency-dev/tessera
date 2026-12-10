@@ -286,9 +286,9 @@ func TestWitnessGatewayReportsUnknownWitnessSigs(t *testing.T) {
 		},
 	} {
 		t.Run(test.desc, func(t *testing.T) {
-			reports := &unknownSigReports{}
+			logs := &logRecorder{}
 			old := slog.Default()
-			slog.SetDefault(slog.New(reports))
+			slog.SetDefault(slog.New(logs))
 			t.Cleanup(func() { slog.SetDefault(old) })
 
 			g, err := witness.NewGateway(t.Context(), witness.Options{
@@ -302,14 +302,31 @@ func TestWitnessGatewayReportsUnknownWitnessSigs(t *testing.T) {
 			if _, n := collectSigs(t, g.CosignCheckpoint(t.Context(), logSignedCheckpoint, logSignedCheckpointSize)); n != 1 {
 				t.Fatalf("got signatures from %d witnesses, want 1", n)
 			}
-			gotReports := reports.get()
-			gotNames := make([]string, 0, len(gotReports))
-			for _, r := range gotReports {
-				gotNames = append(gotNames, r.name)
-				if r.cpSize != logSignedCheckpointSize {
-					t.Errorf("reported cpSize = %d, want %d", r.cpSize, logSignedCheckpointSize)
+			var gotNames []string
+			for _, r := range logs.get() {
+				if r.Level != slog.LevelWarn || r.Message != "WitnessGateway: unknown signature from witness" {
+					continue
 				}
-				reconstructed := fmt.Sprintf("%s\n— %s %s\n", cp, r.name, r.signature)
+				var (
+					name, sig string
+					cpSize    uint64
+				)
+				r.Attrs(func(a slog.Attr) bool {
+					switch a.Key {
+					case "name":
+						name = a.Value.String()
+					case "cpSize":
+						cpSize = a.Value.Uint64()
+					case "signature":
+						sig = a.Value.String()
+					}
+					return true
+				})
+				gotNames = append(gotNames, name)
+				if cpSize != logSignedCheckpointSize {
+					t.Errorf("reported cpSize = %d, want %d", cpSize, logSignedCheckpointSize)
+				}
+				reconstructed := fmt.Sprintf("%s\n— %s %s\n", cp, name, sig)
 				if _, err := note.Open([]byte(reconstructed), note.VerifierList(wit2Verifier)); err != nil {
 					t.Errorf("logged unknown signature failed to verify: %v", err)
 				}
@@ -321,49 +338,27 @@ func TestWitnessGatewayReportsUnknownWitnessSigs(t *testing.T) {
 	}
 }
 
-type unknownSigReport struct {
-	name      string
-	cpSize    uint64
-	signature string
-}
-
-// unknownSigReports is an slog.Handler which records details of each signature the
-// witness gateway reports as unknown.
-type unknownSigReports struct {
+// logRecorder is an slog.Handler that records cloned slog.Records for inspection in tests.
+type logRecorder struct {
 	mu      sync.Mutex
-	reports []unknownSigReport
+	records []slog.Record
 }
 
-func (h *unknownSigReports) Enabled(context.Context, slog.Level) bool { return true }
-func (h *unknownSigReports) WithAttrs([]slog.Attr) slog.Handler       { return h }
-func (h *unknownSigReports) WithGroup(string) slog.Handler            { return h }
+func (h *logRecorder) Enabled(context.Context, slog.Level) bool { return true }
+func (h *logRecorder) WithAttrs([]slog.Attr) slog.Handler       { return h }
+func (h *logRecorder) WithGroup(string) slog.Handler            { return h }
 
-func (h *unknownSigReports) Handle(_ context.Context, r slog.Record) error {
-	if r.Level != slog.LevelWarn || r.Message != "WitnessGateway: unknown signature from witness" {
-		return nil
-	}
-	var rep unknownSigReport
-	r.Attrs(func(a slog.Attr) bool {
-		switch a.Key {
-		case "name":
-			rep.name = a.Value.String()
-		case "cpSize":
-			rep.cpSize = a.Value.Uint64()
-		case "signature":
-			rep.signature = a.Value.String()
-		}
-		return true
-	})
+func (h *logRecorder) Handle(_ context.Context, r slog.Record) error {
 	h.mu.Lock()
-	h.reports = append(h.reports, rep)
+	h.records = append(h.records, r.Clone())
 	h.mu.Unlock()
 	return nil
 }
 
-func (h *unknownSigReports) get() []unknownSigReport {
+func (h *logRecorder) get() []slog.Record {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	return slices.Clone(h.reports)
+	return slices.Clone(h.records)
 }
 
 func exactly(x int32) func(actual int32) error {
@@ -666,6 +661,111 @@ func TestWitnessGatewayLateUpdate(t *testing.T) {
 	defer mu.Unlock()
 	if !slices.Equal(requests, want) {
 		t.Errorf("wit2 got requests (old, size) %v, want %v", requests, want)
+	}
+}
+
+func TestWitnessGatewayContextCancellation(t *testing.T) {
+	const logSignedCheckpointSize = 9
+	logSignedCheckpoint, _ := loadCheckpoint(t, logSignedCheckpointSize)
+
+	wit1Verifier, err := f_note.NewVerifierForCosignatureV1(wit1Vkey)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name           string
+		cancelInFlight bool
+		preCancel      bool
+		timeout        time.Duration
+		wantCalls      int32
+		wantLogLevel   slog.Level
+		wantLogMsg     string
+	}{
+		{
+			name:           "in-flight cancel",
+			cancelInFlight: true,
+			wantCalls:      1,
+			wantLogLevel:   slog.LevelDebug,
+			wantLogMsg:     "WitnessGateway: witness update canceled",
+		},
+		{
+			name:         "pre-canceled context",
+			preCancel:    true,
+			wantCalls:    0,
+			wantLogLevel: slog.LevelDebug,
+			wantLogMsg:   "WitnessGateway: witness update canceled",
+		},
+		{
+			name:         "deadline exceeded",
+			timeout:      100 * time.Millisecond,
+			wantCalls:    1,
+			wantLogLevel: slog.LevelError,
+			wantLogMsg:   "WitnessGateway: failed to update witness",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var (
+				ctx    context.Context
+				cancel context.CancelFunc
+			)
+			if tc.timeout > 0 {
+				ctx, cancel = context.WithTimeout(t.Context(), tc.timeout)
+			} else {
+				ctx, cancel = context.WithCancel(t.Context())
+			}
+			defer cancel()
+			if tc.preCancel {
+				cancel()
+			}
+
+			var calls atomic.Int32
+			release := make(chan struct{})
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				if tc.cancelInFlight {
+					cancel()
+				}
+				<-release
+			}))
+			defer ts.Close()
+			defer close(release)
+
+			logs := &logRecorder{}
+			old := slog.Default()
+			slog.SetDefault(slog.New(logs))
+			t.Cleanup(func() { slog.SetDefault(old) })
+
+			g, err := witness.NewGateway(t.Context(), witness.Options{
+				HTTPClient: ts.Client(),
+				Witnesses:  []witness.Witness{{URL: mustURL(t, ts.URL), Verifiers: []note.Verifier{wit1Verifier}}},
+				FetchTiles: testLogTileFetcher,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if _, n := collectSigs(t, g.CosignCheckpoint(ctx, logSignedCheckpoint, logSignedCheckpointSize)); n != 0 {
+				t.Fatalf("got %d sigs, want 0", n)
+			}
+
+			if got := calls.Load(); got != tc.wantCalls {
+				t.Errorf("HTTP calls = %d, want %d", got, tc.wantCalls)
+			}
+
+			var gotExpectedLog bool
+			for _, r := range logs.get() {
+				if tc.wantLogLevel < slog.LevelError && r.Level >= slog.LevelError {
+					t.Errorf("unexpected error log: %+v", r)
+				}
+				if r.Level == tc.wantLogLevel && r.Message == tc.wantLogMsg {
+					gotExpectedLog = true
+				}
+			}
+			if !gotExpectedLog {
+				t.Errorf("expected log (%v, %q), got %+v", tc.wantLogLevel, tc.wantLogMsg, logs.get())
+			}
+		})
 	}
 }
 
