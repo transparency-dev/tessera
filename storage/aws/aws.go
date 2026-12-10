@@ -136,6 +136,10 @@ type sequencer interface {
 	// nextIndex returns the next available index in the log.
 	nextIndex(ctx context.Context) (uint64, error)
 
+	// raiseNextIndex raises the next index to the integrated tree size, if it's lower, and returns the
+	// size it raised it to, or 0 if it didn't.
+	raiseNextIndex(ctx context.Context) (uint64, error)
+
 	// publishCheckpoint coordinates the publication of new checkpoints based on the current integrated tree.
 	publishCheckpoint(ctx context.Context, minStaleActive, minStaleRepub time.Duration, f func(ctx context.Context, size uint64, root []byte) error) (time.Time, error)
 
@@ -245,6 +249,13 @@ func (s *Storage) newAppender(ctx context.Context, o objStore, seq sequencer, op
 	}()
 	if opts.CheckpointInterval() < minCheckpointInterval {
 		return nil, nil, fmt.Errorf("requested CheckpointInterval (%v) is less than minimum permitted %v", opts.CheckpointInterval(), minCheckpointInterval)
+	}
+	raisedTo, err := seq.raiseNextIndex(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	if raisedTo > 0 {
+		slog.WarnContext(ctx, "Raised the next index to the tree size left by a migration. If that migration didn't finish, finish it before adding entries.", slog.Uint64("size", raisedTo))
 	}
 
 	logStore := &logResourceStore{
@@ -644,6 +655,11 @@ func (m *MigrationStorage) AwaitIntegration(ctx context.Context, sourceSize uint
 				slog.WarnContext(ctx, "integrate", slog.Any("error", err))
 			}
 			if newSize == sourceSize {
+				// Leave the next index at the tree size, so that an appender can take over.
+				if _, err := m.sequencer.raiseNextIndex(ctx); err != nil {
+					slog.WarnContext(ctx, "raiseNextIndex", slog.Any("error", err))
+					continue
+				}
 				slog.InfoContext(ctx, "Integration complete", slog.Uint64("size", newSize), slog.String("root", fmt.Sprintf("%x", newRoot)))
 				return newRoot, nil
 			}
@@ -1365,6 +1381,30 @@ func (s *mySQLSequencer) nextIndex(ctx context.Context) (uint64, error) {
 	}
 
 	return nextSeq, nil
+}
+
+// raiseNextIndex raises SeqCoord.next to IntCoord.seq, if it's lower, so that an appender doesn't
+// assign indices the tree already holds, and returns the size it raised it to, or 0. A migration
+// integrates entries without sequencing them.
+func (s *mySQLSequencer) raiseNextIndex(ctx context.Context) (uint64, error) {
+	// Read the tree size without locking IntCoord, which integration holds while it writes. The tree
+	// only grows, so a stale size is safe.
+	size, _, err := s.currentTree(ctx)
+	if err != nil {
+		return 0, fmt.Errorf("failed to raise SeqCoord.next: %v", err)
+	}
+	r, err := s.dbPool.ExecContext(ctx, "UPDATE SeqCoord SET next = ? WHERE id = ? AND next < ?", size, 0, size)
+	if err != nil {
+		return 0, fmt.Errorf("failed to raise SeqCoord.next: %v", err)
+	}
+	n, err := r.RowsAffected()
+	if err != nil {
+		return 0, fmt.Errorf("failed to raise SeqCoord.next: %v", err)
+	}
+	if n == 0 {
+		return 0, nil
+	}
+	return size, nil
 }
 
 // close closes the sequencer's connection pool.
