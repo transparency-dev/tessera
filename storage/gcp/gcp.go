@@ -250,30 +250,10 @@ func (s *Storage) Appender(ctx context.Context, opts *tessera.AppendOptions) (*t
 		bucketPrefix: s.cfg.BucketPrefix,
 	}
 
-	spannerClient, closeClient := s.cfg.SpannerClient, func() {}
-	if spannerClient == nil {
-		var err error
-		spannerClient, err = spanner.NewClient(ctx, s.cfg.Spanner)
-		if err != nil {
-			return nil, nil, fmt.Errorf("failed to connect to Spanner: %v", err)
-		}
-		// This appender created the client, so it closes it.
-		closeClient = spannerClient.Close
-	}
-	table := func(t string) string {
-		return s.cfg.SpannerTablePrefix + t
-	}
-	if err := initDB(ctx, s.cfg.Spanner, spannerClient, table); err != nil {
-		closeClient()
-		return nil, nil, fmt.Errorf("failed to verify/init Spanner schema: %v", err)
-	}
-
-	seq, err := newSpannerCoordinator(ctx, spannerClient, table, uint64(opts.PushbackMaxOutstanding()))
+	seq, err := s.newCoordinator(ctx, uint64(opts.PushbackMaxOutstanding()))
 	if err != nil {
-		closeClient()
-		return nil, nil, fmt.Errorf("failed to create Spanner coordinator: %v", err)
+		return nil, nil, err
 	}
-	seq.closeClient = closeClient
 
 	a, lr, err := s.newAppender(ctx, gs, seq, opts)
 	if err != nil {
@@ -282,6 +262,39 @@ func (s *Storage) Appender(ctx context.Context, opts *tessera.AppendOptions) (*t
 	return &tessera.Appender{
 		Add: a.Add,
 	}, lr, nil
+}
+
+// newCoordinator returns a Spanner coordinator using Config.SpannerClient or, if that's nil, a new
+// client that the coordinator's close closes. The new client isn't kept in the Config, so that
+// other lifecycles from this Storage don't share a client one of them closes.
+func (s *Storage) newCoordinator(ctx context.Context, maxOutstanding uint64) (_ *spannerCoordinator, err error) {
+	spannerClient, closeClient := s.cfg.SpannerClient, func() {}
+	if spannerClient == nil {
+		spannerClient, err = spanner.NewClient(ctx, s.cfg.Spanner)
+		if err != nil {
+			return nil, fmt.Errorf("failed to connect to Spanner: %v", err)
+		}
+		// This lifecycle created the client, so it closes it.
+		closeClient = spannerClient.Close
+	}
+	defer func() {
+		if err != nil {
+			closeClient()
+		}
+	}()
+	table := func(t string) string {
+		return s.cfg.SpannerTablePrefix + t
+	}
+	if err = initDB(ctx, s.cfg.Spanner, spannerClient, table); err != nil {
+		return nil, fmt.Errorf("failed to verify/init Spanner schema: %v", err)
+	}
+
+	seq, err := newSpannerCoordinator(ctx, spannerClient, table, maxOutstanding)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create Spanner coordinator: %v", err)
+	}
+	seq.closeClient = closeClient
+	return seq, nil
 }
 
 // newAppender creates and initialises a tessera.Appender struct with the provided underlying storage implementations.
@@ -1581,6 +1594,8 @@ func (s *gcsStorage) deleteObjectsWithPrefix(ctx context.Context, objPrefix stri
 }
 
 // MirrorWriter creates a new GCP storage for the MirrorTarget lifecycle mode.
+//
+// The MirrorWriter closes a Spanner client it created once ctx is done.
 func (s *Storage) MirrorWriter(ctx context.Context, opts *tessera.MirrorOptions) (tessera.MirrorWriter, tessera.LogReader, error) {
 	var err error
 	if s.cfg.GCSClient == nil {
@@ -1589,21 +1604,9 @@ func (s *Storage) MirrorWriter(ctx context.Context, opts *tessera.MirrorOptions)
 			return nil, nil, fmt.Errorf("failed to create GCS client: %v", err)
 		}
 	}
-	if s.cfg.SpannerClient == nil {
-		s.cfg.SpannerClient, err = spanner.NewClient(ctx, s.cfg.Spanner)
-		if err != nil {
-			return nil, nil, fmt.Errorf("failed to connect to Spanner: %v", err)
-		}
-	}
-	table := func(t string) string {
-		return s.cfg.SpannerTablePrefix + t
-	}
-	if err := initDB(ctx, s.cfg.Spanner, s.cfg.SpannerClient, table); err != nil {
-		return nil, nil, fmt.Errorf("failed to verify/init Spanner schema: %v", err)
-	}
-	seq, err := newSpannerCoordinator(ctx, s.cfg.SpannerClient, table, 0)
+	seq, err := s.newCoordinator(ctx, 0)
 	if err != nil {
-		return nil, nil, fmt.Errorf("failed to create Spanner coordinator: %v", err)
+		return nil, nil, err
 	}
 	gs := &gcsStorage{
 		gcsClient:    s.cfg.GCSClient,
@@ -1625,6 +1628,9 @@ func (s *Storage) MirrorWriter(ctx context.Context, opts *tessera.MirrorOptions)
 		// upload aren't counted until they're integrated, so the next index is the integrated size.
 		nextIndex: m.IntegratedSize,
 	}
+
+	context.AfterFunc(ctx, seq.close)
+
 	return m, lr, nil
 }
 
@@ -1836,6 +1842,8 @@ func (w *mirrorWriter) UpdateCheckpoint(ctx context.Context, fn func(oldCP []byt
 }
 
 // MigrationWriter creates a new GCP storage for the MigrationTarget lifecycle mode.
+//
+// The MigrationWriter closes a Spanner client it created once ctx is done.
 func (s *Storage) MigrationWriter(ctx context.Context, opts *tessera.MigrationOptions) (migrate.MigrationWriter, tessera.LogReader, error) {
 	var err error
 	if s.cfg.GCSClient == nil {
@@ -1845,27 +1853,14 @@ func (s *Storage) MigrationWriter(ctx context.Context, opts *tessera.MigrationOp
 		}
 	}
 
-	if s.cfg.SpannerClient == nil {
-		s.cfg.SpannerClient, err = spanner.NewClient(ctx, s.cfg.Spanner)
-		if err != nil {
-			return nil, nil, fmt.Errorf("failed to connect to Spanner: %v", err)
-		}
-	}
-	table := func(t string) string {
-		return s.cfg.SpannerTablePrefix + t
-	}
-	if err := initDB(ctx, s.cfg.Spanner, s.cfg.SpannerClient, table); err != nil {
-		return nil, nil, fmt.Errorf("failed to verify/init Spanner schema: %v", err)
-	}
-
-	seq, err := newSpannerCoordinator(ctx, s.cfg.SpannerClient, table, 0)
+	seq, err := s.newCoordinator(ctx, 0)
 	if err != nil {
-		return nil, nil, fmt.Errorf("failed to create Spanner sequencer: %v", err)
+		return nil, nil, err
 	}
 	m := &MigrationStorage{
 		s:            s,
 		dbPool:       seq.dbPool,
-		table:        table,
+		table:        seq.table,
 		bundleHasher: opts.LeafHasher(),
 		sequencer:    seq,
 		logStore: &logResourceStore{
@@ -1888,6 +1883,9 @@ func (s *Storage) MigrationWriter(ctx context.Context, opts *tessera.MigrationOp
 			return 0, nil
 		},
 	}
+
+	context.AfterFunc(ctx, seq.close)
+
 	return m, r, nil
 }
 

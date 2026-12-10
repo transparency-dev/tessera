@@ -29,6 +29,7 @@ import (
 	"net/url"
 	"os"
 	"reflect"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -557,6 +558,148 @@ func TestAppenderClosesSpannerClient(t *testing.T) {
 				t.Fatal("the appender did not close its Spanner client")
 			}
 		})
+	}
+}
+
+// TestWritersCloseSpannerClient checks that the MigrationWriter and MirrorWriter lifecycles close
+// a Spanner client that Tessera created once their context is done, without keeping it in the
+// Config, and leave a caller's client open.
+func TestWritersCloseSpannerClient(t *testing.T) {
+	ctx := t.Context()
+	// The GCS client is never used here, so it needs no credentials or server.
+	t.Setenv("STORAGE_EMULATOR_HOST", "127.0.0.1:1")
+	gcsClient, err := gcs.NewClient(ctx, gcs.WithJSONReads())
+	if err != nil {
+		t.Fatalf("gcs.NewClient: %v", err)
+	}
+	defer func() { _ = gcsClient.Close() }()
+
+	// Each writer returns the Spanner client its lifecycle uses.
+	writers := []struct {
+		name   string
+		create func(ctx context.Context, s *Storage) (*spanner.Client, error)
+	}{
+		{name: "MigrationWriter", create: func(ctx context.Context, s *Storage) (*spanner.Client, error) {
+			w, _, err := s.MigrationWriter(ctx, tessera.NewMigrationOptions())
+			if err != nil {
+				return nil, err
+			}
+			return w.(*MigrationStorage).dbPool, nil
+		}},
+		{name: "MirrorWriter", create: func(ctx context.Context, s *Storage) (*spanner.Client, error) {
+			w, _, err := s.MirrorWriter(ctx, tessera.NewMirrorOptions())
+			if err != nil {
+				return nil, err
+			}
+			return w.(*mirrorWriter).seq.dbPool, nil
+		}},
+	}
+	for _, w := range writers {
+		for _, test := range []struct {
+			desc      string
+			ownClient bool
+		}{
+			{desc: "its own client", ownClient: true},
+			{desc: "a caller's client"},
+		} {
+			t.Run(w.name+", "+test.desc, func(t *testing.T) {
+				db, closeDB := newSpannerDB(t)
+				defer closeDB()
+				defer db.Close()
+				cfg := Config{Spanner: testSpannerDB, GCSClient: gcsClient}
+				if !test.ownClient {
+					cfg.SpannerClient = db
+				}
+				s := &Storage{cfg: cfg}
+				mctx, cancel := context.WithCancel(ctx)
+				defer cancel()
+				client, err := w.create(mctx, s)
+				if err != nil {
+					t.Fatalf("%s: %v", w.name, err)
+				}
+				if test.ownClient && s.cfg.SpannerClient != nil {
+					t.Errorf("%s kept the Spanner client it created in the Config", w.name)
+				}
+				read := func() error {
+					_, err := client.Single().ReadRow(ctx, "Tessera", spanner.Key{0}, []string{"compatibilityVersion"})
+					return err
+				}
+				if err := read(); err != nil {
+					t.Fatalf("read before the context is done: %v", err)
+				}
+				cancel()
+				if !test.ownClient {
+					time.Sleep(100 * time.Millisecond)
+					if err := read(); err != nil {
+						t.Errorf("read with the caller's client after the %s finished: %v, want it still open", w.name, err)
+					}
+					return
+				}
+				for deadline := time.Now().Add(5 * time.Second); read() == nil; time.Sleep(10 * time.Millisecond) {
+					if time.Now().After(deadline) {
+						t.Fatalf("the %s did not close its Spanner client", w.name)
+					}
+				}
+			})
+		}
+	}
+}
+
+// TestNewCoordinatorClosesClientOnFailure checks that newCoordinator closes a Spanner client it
+// created when it fails, as there is then nothing the caller could close.
+func TestNewCoordinatorClosesClientOnFailure(t *testing.T) {
+	ctx := t.Context()
+	db, closeDB := newSpannerDB(t)
+	defer closeDB()
+	defer db.Close()
+
+	before := goroutines()
+	if openSpannerClients(nil) == 0 {
+		t.Fatal("openSpannerClients doesn't count db: has the Spanner client's goroutine been renamed?")
+	}
+	// New would reject this prefix; here it makes initDB fail.
+	s := &Storage{cfg: Config{Spanner: testSpannerDB, SpannerTablePrefix: "not a table prefix"}}
+	for range 3 {
+		if _, err := s.newCoordinator(ctx, 0); err == nil {
+			t.Fatal("newCoordinator succeeded with an invalid table prefix")
+		}
+	}
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		got := openSpannerClients(before)
+		if got == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%d Spanner clients left open after 3 failures, want 0", got)
+		}
+	}
+}
+
+// openSpannerClients returns the number of Spanner clients opened since before was taken that are
+// still open: each runs a multiplexSessionWorker goroutine until it's closed.
+func openSpannerClients(before map[string]string) int {
+	n := 0
+	for id, stack := range goroutines() {
+		if _, ok := before[id]; !ok && strings.Contains(stack, "spanner.(*sessionManager).multiplexSessionWorker(") {
+			n++
+		}
+	}
+	return n
+}
+
+// goroutines returns the stack of each running goroutine, by goroutine ID. A new goroutine never
+// gets an ID that was used before, so one whose ID isn't in an earlier result started after it.
+func goroutines() map[string]string {
+	buf := make([]byte, 1<<20)
+	for {
+		if n := runtime.Stack(buf, true); n < len(buf) {
+			stacks := map[string]string{}
+			for _, stack := range strings.Split(string(buf[:n]), "\n\n") {
+				stacks[strings.Fields(stack)[1]] = stack // "goroutine <ID> [<state>]:"
+			}
+			return stacks
+		}
+		buf = make([]byte, 2*len(buf))
 	}
 }
 
