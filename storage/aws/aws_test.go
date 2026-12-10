@@ -325,6 +325,33 @@ func goroutines() map[string]string {
 	}
 }
 
+// TestMigrationWriterLogReader checks that the LogReader returned by MigrationWriter reports the
+// integrated size from IntegratedSize and NextIndex.
+func TestMigrationWriterLogReader(t *testing.T) {
+	ctx := t.Context()
+	if canSkipMySQLTest(t, ctx) {
+		slog.WarnContext(ctx, "MySQL not available, skipping", slog.String("name", t.Name()))
+		t.Skip("MySQL not available, skipping test")
+	}
+	mustDropTables(t, ctx)
+
+	s := &Storage{cfg: Config{DSN: *mySQLURI, SDKConfig: &aws.Config{}, S3Options: func(*s3.Options) {}}}
+	mw, lr, err := s.MigrationWriter(ctx, tessera.NewMigrationOptions())
+	if err != nil {
+		t.Fatalf("MigrationWriter: %v", err)
+	}
+	const size = 42
+	if _, err := mw.(*MigrationStorage).dbPool.ExecContext(ctx, "UPDATE IntCoord SET seq = ? WHERE id = 0", size); err != nil {
+		t.Fatalf("set integrated size: %v", err)
+	}
+	if got, err := lr.IntegratedSize(ctx); err != nil || got != size {
+		t.Errorf("IntegratedSize: got (%d, %v), want %d", got, err, size)
+	}
+	if got, err := lr.NextIndex(ctx); err != nil || got != size {
+		t.Errorf("NextIndex: got (%d, %v), want %d", got, err, size)
+	}
+}
+
 func TestMySQLSequencerPushback(t *testing.T) {
 	ctx := context.Background()
 	if canSkipMySQLTest(t, ctx) {

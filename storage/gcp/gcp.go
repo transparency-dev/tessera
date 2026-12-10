@@ -1884,9 +1884,9 @@ func (s *Storage) MigrationWriter(ctx context.Context, opts *tessera.MigrationOp
 			s, _, err := m.sequencer.currentTree(ctx)
 			return s, err
 		},
-		nextIndex: func(context.Context) (uint64, error) {
-			return 0, nil
-		},
+		// Migrations don't assign indices (they come from the source log), so the next index is the
+		// integrated size.
+		nextIndex: m.IntegratedSize,
 	}
 	return m, r, nil
 }
