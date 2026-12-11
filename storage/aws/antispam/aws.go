@@ -33,6 +33,7 @@ import (
 	"github.com/transparency-dev/tessera"
 	"github.com/transparency-dev/tessera/client"
 	"github.com/transparency-dev/tessera/internal/otel"
+	storage "github.com/transparency-dev/tessera/storage/internal"
 	"go.opentelemetry.io/otel/trace"
 
 	_ "github.com/go-sql-driver/mysql"
@@ -92,6 +93,9 @@ type AntispamStorage struct {
 	// When pushBack is true, the decorator will start returning a wrapped ErrPushback to all calls.
 	pushBack atomic.Bool
 
+	// lookups coalesces concurrent dedup lookups into multi-key queries.
+	lookups *storage.LookupBatcher
+
 	numLookups atomic.Uint64
 	numWrites  atomic.Uint64
 	numHits    atomic.Uint64
@@ -143,6 +147,8 @@ func NewAntispam(ctx context.Context, dsn string, opts AntispamOpts) (*AntispamS
 		_ = dbPool.Close()
 		return nil, fmt.Errorf("schema is not compatible with this version of the Tessera library: %v", err)
 	}
+	// The batcher runs until Close, not until ctx is done: ctx may only cover setup.
+	r.lookups = storage.NewLookupBatcher(r.lookupMany, lookupMaxBatch, lookupMaxInFlight, lookupTimeout)
 	return r, nil
 }
 
@@ -151,6 +157,7 @@ func NewAntispam(ctx context.Context, dsn string, opts AntispamOpts) (*AntispamS
 // Call it once nothing uses the antispam: after the appender it was given to has been shut down,
 // and that appender's context is done.
 func (s *AntispamStorage) Close() error {
+	s.lookups.Close()
 	return s.dbPool.Close()
 }
 
@@ -209,20 +216,55 @@ func (s *AntispamStorage) checkDataCompatibility(ctx context.Context) error {
 	return nil
 }
 
+const (
+	// lookupMaxBatch is the most keys sent in one dedup query.
+	lookupMaxBatch = 256
+	// lookupMaxInFlight is the most dedup queries outstanding at once. Lookups
+	// arriving while this many are running are batched into the next query.
+	lookupMaxInFlight = 8
+	// lookupTimeout bounds one dedup query.
+	lookupTimeout = 10 * time.Second
+)
+
 // index returns the index (if any) previously associated with the provided hash
 func (d *AntispamStorage) index(ctx context.Context, h []byte) (*uint64, error) {
 	d.numLookups.Add(1)
-	row := d.dbPool.QueryRowContext(ctx, "SELECT idx FROM AntispamIDSeq WHERE h = ?", h)
-
-	var idx uint64
-	if err := row.Scan(&idx); err != nil {
-		if err == sql.ErrNoRows {
-			return nil, nil
-		}
-		return nil, fmt.Errorf("error during scan: %v", err)
+	idx, err := d.lookups.Lookup(ctx, h)
+	if err != nil {
+		return nil, err
 	}
-	d.numHits.Add(1)
-	return &idx, nil
+	if idx != nil {
+		d.numHits.Add(1)
+	}
+	return idx, nil
+}
+
+// lookupMany returns the indices stored for any of the given hashes, in one
+// query.
+func (d *AntispamStorage) lookupMany(ctx context.Context, hs [][]byte) (map[string]uint64, error) {
+	q := "SELECT h, idx FROM AntispamIDSeq WHERE h IN (?" + strings.Repeat(",?", len(hs)-1) + ")"
+	args := make([]any, len(hs))
+	for i, h := range hs {
+		args[i] = h
+	}
+	rows, err := d.dbPool.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, fmt.Errorf("antispam lookup: %v", err)
+	}
+	defer func() { _ = rows.Close() }()
+	found := make(map[string]uint64, len(hs))
+	for rows.Next() {
+		var h []byte
+		var idx uint64
+		if err := rows.Scan(&h, &idx); err != nil {
+			return nil, fmt.Errorf("error during scan: %v", err)
+		}
+		found[string(h)] = idx
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("antispam lookup: %v", err)
+	}
+	return found, nil
 }
 
 // Decorator returns a function which will wrap an underlying Add delegate with

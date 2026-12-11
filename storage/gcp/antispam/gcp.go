@@ -42,6 +42,7 @@ import (
 	"github.com/transparency-dev/tessera"
 	"github.com/transparency-dev/tessera/client"
 	"github.com/transparency-dev/tessera/internal/otel"
+	storage "github.com/transparency-dev/tessera/storage/internal"
 	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc/codes"
 )
@@ -154,6 +155,8 @@ func NewAntispam(ctx context.Context, spannerDB string, opts AntispamOpts) (*Ant
 		closeClient: closeClient,
 		table:       table,
 	}
+	// The batcher runs until Close, not until ctx is done: ctx may only cover setup.
+	r.lookups = storage.NewLookupBatcher(r.lookupMany, lookupMaxBatch, lookupMaxInFlight, lookupTimeout)
 
 	return r, nil
 }
@@ -164,6 +167,7 @@ func NewAntispam(ctx context.Context, spannerDB string, opts AntispamOpts) (*Ant
 // Call it once nothing uses the antispam: after the appender it was given to has been shut down,
 // and that appender's context is done.
 func (s *AntispamStorage) Close() error {
+	s.lookups.Close()
 	s.closeClient()
 	return nil
 }
@@ -185,32 +189,64 @@ type AntispamStorage struct {
 	// When pushBack is true, the decorator will start returning a wrapped ErrPushback to all calls.
 	pushBack atomic.Bool
 
+	// lookups coalesces concurrent dedup lookups into multi-key reads.
+	lookups *storage.LookupBatcher
+
 	numLookups atomic.Uint64
 	numWrites  atomic.Uint64
 	numHits    atomic.Uint64
 }
 
+const (
+	// lookupMaxBatch is the most keys sent in one dedup read.
+	lookupMaxBatch = 256
+	// lookupMaxInFlight is the most dedup reads outstanding at once. Lookups
+	// arriving while this many are running are batched into the next read.
+	lookupMaxInFlight = 16
+	// lookupTimeout bounds one dedup read.
+	lookupTimeout = 10 * time.Second
+)
+
 // index returns the index (if any) previously associated with the provided hash
 func (d *AntispamStorage) index(ctx context.Context, h []byte) (*uint64, error) {
 	return otel.Trace(ctx, "tessera.antispam.gcp.index", tracer, func(ctx context.Context, span trace.Span) (*uint64, error) {
 		d.numLookups.Add(1)
-		var idx int64
-		if row, err := d.dbPool.Single().ReadRowWithOptions(ctx, d.table("IDSeq"), spanner.Key{h}, []string{"idx"}, &spanner.ReadOptions{RequestTag: "tessera.op=antispam.index"}); err != nil {
-			if c := spanner.ErrCode(err); c == codes.NotFound {
-				span.AddEvent("tessera.miss")
-				return nil, nil
-			}
+		idx, err := d.lookups.Lookup(ctx, h)
+		if err != nil {
 			return nil, err
-		} else {
-			if err := row.Column(0, &idx); err != nil {
-				return nil, fmt.Errorf("failed to read antispam index: %v", err)
-			}
-			idx := uint64(idx)
-			span.AddEvent("tessera.hit")
-			d.numHits.Add(1)
-			return &idx, nil
 		}
+		if idx == nil {
+			span.AddEvent("tessera.miss")
+			return nil, nil
+		}
+		span.AddEvent("tessera.hit")
+		d.numHits.Add(1)
+		return idx, nil
 	})
+}
+
+// lookupMany returns the indices stored for any of the given hashes, in one
+// Spanner read.
+func (d *AntispamStorage) lookupMany(ctx context.Context, hs [][]byte) (map[string]uint64, error) {
+	keys := make([]spanner.KeySet, len(hs))
+	for i, h := range hs {
+		keys[i] = spanner.Key{h}
+	}
+	found := make(map[string]uint64, len(hs))
+	opts := &spanner.ReadOptions{RequestTag: "tessera.op=antispam.index"}
+	err := d.dbPool.Single().ReadWithOptions(ctx, d.table("IDSeq"), spanner.KeySets(keys...), []string{"h", "idx"}, opts).Do(func(r *spanner.Row) error {
+		var h []byte
+		var idx int64
+		if err := r.Columns(&h, &idx); err != nil {
+			return fmt.Errorf("failed to read antispam index: %v", err)
+		}
+		found[string(h)] = uint64(idx)
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return found, nil
 }
 
 // Decorator returns a function which will wrap an underlying Add delegate with
