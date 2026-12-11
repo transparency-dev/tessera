@@ -27,3 +27,13 @@ jobs:
           tg_version: ${{ env.tg_version }}
           tg_dir: 'deployment'
           tg_command: 'hclfmt --terragrunt-check --terragrunt-diff'
+
+      - name: Validate AWS OpenTofu modules
+        run: |
+          for dir in deployment/modules/aws/storage deployment/modules/aws/codelab; do
+            (
+              cd "$dir"
+              tofu init -backend=false
+              tofu validate
+            )
+          done
