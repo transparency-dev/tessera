@@ -1,0 +1,79 @@
+x-conformance: &conformance
+  image: tessera-conformance-aws:local
+  build:
+    context: ../../../../
+    dockerfile: ./cmd/conformance/aws/Dockerfile
+  environment:
+    AWS_EC2_METADATA_DISABLED: "true"
+  command:
+    - "--listen=:2024"
+    - "--bucket=tessera-ci"
+    - "--db_host=mysql"
+    - "--db_port=3306"
+    - "--db_user=root"
+    - "--db_password=root"
+    - "--db_name=tessera"
+    - "--db_max_conns=50"
+    - "--db_max_idle_conns=20"
+    - "--antispam=true"
+    - "--antispam_db_name=antispam"
+    - "--s3_endpoint=http://seaweedfs:8333"
+    - "--s3_access_key=tessera-s3"
+    - "--s3_secret=tessera-s3-secret"
+    - "--signer=${TESSERA_SIGNER:-PRIVATE+KEY+example.com/log/testdata+33d7b496+AeymY/SZAX0jZcJ8enZ5FY1Dz+wTML2yWSkK+9DSF3eg}"
+    - "--publish_interval=1s"
+    - "--slog_level=-4"
+  depends_on:
+    mysql:
+      condition: service_healthy
+    seaweedfs:
+      condition: service_healthy
+  healthcheck:
+    test: ["CMD-SHELL", "wget -qO- http://seaweedfs:8333/tessera-ci/checkpoint >/dev/null && nc -z 127.0.0.1 2024"]
+    interval: 1s
+    timeout: 2s
+    retries: 30
+
+services:
+  mysql:
+    # Keep in sync with the Aurora engine_version in deployment/modules/aws/storage/main.tf.
+    image: mysql:8.0@sha256:7dcddc01f13bab2f15cde676d44d01f61fc9f99fe7785e86196dfc07d358ae2b
+    command:
+      - "--max-connections=2000"
+    environment:
+      MYSQL_ROOT_PASSWORD: root
+      MYSQL_DATABASE: tessera
+    volumes:
+      - ./init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-uroot", "-proot", "--silent"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+
+  seaweedfs:
+    image: chrislusf/seaweedfs:4.57@sha256:ac75168c58bd25cb9a01ae7e41647373c53a20894ed5696f3aa2d17f12a29e6f
+    command:
+      - mini
+      - -dir=/tmp/seaweedfs
+      - -bucket=tessera-ci
+      - -s3.config=/etc/seaweedfs/s3.json
+    ports:
+      - "8333:8333"
+    volumes:
+      - ./s3.json:/etc/seaweedfs/s3.json:ro
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:8333/readyz"]
+      interval: 1s
+      timeout: 2s
+      retries: 30
+
+  conformance-1:
+    <<: *conformance
+    ports:
+      - "2024:2024"
+
+  conformance-2:
+    <<: *conformance
+    ports:
+      - "2025:2024"
