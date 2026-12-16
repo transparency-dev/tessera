@@ -1476,6 +1476,31 @@ func newTestMirrorWriter(t *testing.T, opts *tessera.MirrorOptions) (*mirrorWrit
 	return mw, lr, m
 }
 
+// TestMigrationWriterLogReader checks that the LogReader returned by MigrationWriter reports the
+// integrated size from IntegratedSize and NextIndex.
+func TestMigrationWriterLogReader(t *testing.T) {
+	ctx := t.Context()
+	db, closeDB := newSpannerDB(t)
+	defer closeDB()
+	defer db.Close()
+	// The GCS client is never used.
+	s := &Storage{cfg: Config{Spanner: testSpannerDB, SpannerClient: db, GCSClient: &gcs.Client{}}}
+	_, lr, err := s.MigrationWriter(ctx, tessera.NewMigrationOptions())
+	if err != nil {
+		t.Fatalf("MigrationWriter: %v", err)
+	}
+	const size = 42
+	if _, err := db.Apply(ctx, []*spanner.Mutation{spanner.Update("IntCoord", []string{"id", "seq"}, []any{0, size})}); err != nil {
+		t.Fatalf("set integrated size: %v", err)
+	}
+	if got, err := lr.IntegratedSize(ctx); err != nil || got != size {
+		t.Errorf("IntegratedSize: got (%d, %v), want %d", got, err, size)
+	}
+	if got, err := lr.NextIndex(ctx); err != nil || got != size {
+		t.Errorf("NextIndex: got (%d, %v), want %d", got, err, size)
+	}
+}
+
 func TestMirrorWriter_IntegrateBundles(t *testing.T) {
 	baseBundle := &api.EntryBundle{
 		Entries: [][]byte{[]byte("entry1"), []byte("entry2")},
