@@ -590,6 +590,8 @@ func (a *Appender) updateEntryBundles(ctx context.Context, fromSeq uint64, entri
 }
 
 // MigrationWriter creates a new AWS storage for the MigrationWriter lifecycle mode.
+//
+// The MigrationWriter closes its MySQL pool once ctx is done.
 func (s *Storage) MigrationWriter(ctx context.Context, opts *tessera.MigrationOptions) (migrate.MigrationWriter, tessera.LogReader, error) {
 	logStore := &logResourceStore{
 		objStore: &s3Storage{
@@ -610,6 +612,12 @@ func (s *Storage) MigrationWriter(ctx context.Context, opts *tessera.MigrationOp
 		sequencer:    seq,
 		logStore:     logStore,
 	}
+
+	context.AfterFunc(ctx, func() {
+		if err := seq.close(); err != nil {
+			slog.WarnContext(ctx, "Failed to close the MySQL sequencer", slog.Any("error", err))
+		}
+	})
 
 	return m, logStore, nil
 }
