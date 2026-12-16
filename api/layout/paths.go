@@ -151,6 +151,7 @@ func fmtN(N uint64) string {
 }
 
 // ParseTileLevelIndexPartial takes level and index in string, validates and returns the level, index and width in uint64.
+// Only the canonical form that TilePath builds is accepted.
 //
 // Examples:
 // "/tile/0/x001/x234/067" means level 0 and index 1234067 of a full tile.
@@ -170,16 +171,19 @@ func ParseTileLevelIndexPartial(level, index string) (uint64, uint64, uint8, err
 }
 
 // ParseTileLevel takes level in string, validates and returns the level in uint64.
+// Leading zeroes aren't accepted.
 func ParseTileLevel(level string) (uint64, error) {
 	l, err := strconv.ParseUint(level, 10, 64)
-	// Verify that level is an integer between 0 and 63 as specified in the tlog-tiles specification.
-	if l > 63 || err != nil {
+	// Verify that level is an integer between 0 and 63, with no leading zeroes, as specified in the
+	// tlog-tiles specification.
+	if l > 63 || err != nil || strconv.FormatUint(l, 10) != level {
 		return 0, fmt.Errorf("failed to parse tile level")
 	}
 	return l, err
 }
 
 // ParseTileIndexPartial takes index in string, validates and returns the index and width in uint64.
+// Only the canonical form that NWithSuffix builds is accepted.
 func ParseTileIndexPartial(index string) (uint64, uint8, error) {
 	w := uint8(0)
 	indexPaths := strings.Split(index, "/")
@@ -210,6 +214,12 @@ func ParseTileIndexPartial(index string) (uint64, uint8, error) {
 			return 0, 0, fmt.Errorf("failed to parse tile index")
 		}
 		i = i*1000 + n
+	}
+
+	// Accept only the path NWithSuffix builds, so that each tile has one path: this rejects a
+	// leading "x000" group and, as tlog-tiles requires, leading zeroes in the width.
+	if NWithSuffix(0, i, w) != index {
+		return 0, 0, fmt.Errorf("failed to parse tile index")
 	}
 
 	return i, w, nil
