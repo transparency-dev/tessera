@@ -27,6 +27,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"golang.org/x/mod/sumdb/note"
@@ -229,5 +230,5 @@ func getKeyFile(path string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("failed to read key file: %w", err)
 	}
-	return string(k), nil
+	return strings.TrimSpace(string(k)), nil
 }
