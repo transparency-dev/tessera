@@ -129,7 +129,7 @@ func TestMySQLSequencerAssignEntries(t *testing.T) {
 	// Clean tables in case there's already something in there.
 	mustDropTables(t, ctx)
 
-	seq, err := newMySQLSequencer(ctx, *mySQLURI, 1000, 0, 0)
+	seq, err := newMySQLSequencer(ctx, *mySQLURI, 1000, 0, 0, 0)
 	if err != nil {
 		t.Fatalf("newMySQLSequencer: %v", err)
 	}
@@ -173,7 +173,7 @@ func TestMySQLSequencerIdleConnections(t *testing.T) {
 		{desc: "negative keeps none", maxIdleConns: -1, wantClosed: 10},
 	} {
 		t.Run(test.desc, func(t *testing.T) {
-			seq, err := newMySQLSequencer(ctx, *mySQLURI, 1000, 0, test.maxIdleConns)
+			seq, err := newMySQLSequencer(ctx, *mySQLURI, 1000, 0, test.maxIdleConns, 0)
 			if err != nil {
 				t.Fatalf("newMySQLSequencer: %v", err)
 			}
@@ -191,6 +191,44 @@ func TestMySQLSequencerIdleConnections(t *testing.T) {
 	}
 }
 
+// TestMySQLSequencerConnMaxIdleTime checks that a sequencer created with a
+// connMaxIdleTime closes connections that sit idle for longer than that, and
+// that one created without it keeps them.
+func TestMySQLSequencerConnMaxIdleTime(t *testing.T) {
+	ctx := context.Background()
+	if canSkipMySQLTest(t, ctx) {
+		slog.WarnContext(ctx, "MySQL not available, skipping", slog.String("name", t.Name()))
+		t.Skip("MySQL not available, skipping test")
+	}
+	mustDropTables(t, ctx)
+
+	unset, err := newMySQLSequencer(ctx, *mySQLURI, 1000, 0, 0, 0)
+	if err != nil {
+		t.Fatalf("newMySQLSequencer: %v", err)
+	}
+	t.Cleanup(func() { _ = unset.dbPool.Close() })
+	set, err := newMySQLSequencer(ctx, *mySQLURI, 1000, 0, 0, time.Second)
+	if err != nil {
+		t.Fatalf("newMySQLSequencer: %v", err)
+	}
+	t.Cleanup(func() { _ = set.dbPool.Close() })
+	idle := set.dbPool.Stats().Idle
+	if idle == 0 {
+		t.Fatal("pool has no idle connections")
+	}
+
+	// database/sql looks for expired idle connections once a second, so it closes them within 2s.
+	for deadline := time.Now().Add(10 * time.Second); set.dbPool.Stats().MaxIdleTimeClosed < int64(idle) && time.Now().Before(deadline); {
+		time.Sleep(100 * time.Millisecond)
+	}
+	if closed := set.dbPool.Stats().MaxIdleTimeClosed; closed != int64(idle) {
+		t.Errorf("with connMaxIdleTime set, %d of %d idle connections were closed, want all", closed, idle)
+	}
+	if closed := unset.dbPool.Stats().MaxIdleTimeClosed; closed != 0 {
+		t.Errorf("without connMaxIdleTime, %d idle connections were closed, want none", closed)
+	}
+}
+
 // TestMySQLSequencerClosesPoolOnFailure checks that newMySQLSequencer closes the pool it opened
 // when it fails, as there is then nothing the caller could close.
 func TestMySQLSequencerClosesPoolOnFailure(t *testing.T) {
@@ -198,7 +236,7 @@ func TestMySQLSequencerClosesPoolOnFailure(t *testing.T) {
 	t.Run("unreachable", func(t *testing.T) {
 		before := goroutines()
 		for range 3 {
-			if _, err := newMySQLSequencer(ctx, "root:root@tcp(127.0.0.1:1)/tessera", 1000, 0, 0); err == nil {
+			if _, err := newMySQLSequencer(ctx, "root:root@tcp(127.0.0.1:1)/tessera", 1000, 0, 0, 0); err == nil {
 				t.Fatal("newMySQLSequencer succeeded with nothing listening")
 			}
 		}
@@ -211,7 +249,7 @@ func TestMySQLSequencerClosesPoolOnFailure(t *testing.T) {
 			t.Skip("MySQL not available, skipping test")
 		}
 		mustDropTables(t, ctx)
-		seq, err := newMySQLSequencer(ctx, *mySQLURI, 1000, 0, 0)
+		seq, err := newMySQLSequencer(ctx, *mySQLURI, 1000, 0, 0, 0)
 		if err != nil {
 			t.Fatalf("newMySQLSequencer: %v", err)
 		}
@@ -227,7 +265,7 @@ func TestMySQLSequencerClosesPoolOnFailure(t *testing.T) {
 		})
 		before := goroutines()
 		for range 3 {
-			if _, err := newMySQLSequencer(ctx, *mySQLURI, 1000, 0, 0); err == nil {
+			if _, err := newMySQLSequencer(ctx, *mySQLURI, 1000, 0, 0, 0); err == nil {
 				t.Fatal("newMySQLSequencer succeeded with an incompatible schema")
 			}
 		}
@@ -257,7 +295,7 @@ func TestAppenderClosesSequencer(t *testing.T) {
 		{desc: "when newAppender fails", interval: minCheckpointInterval / 2, wantErr: true},
 	} {
 		t.Run(test.desc, func(t *testing.T) {
-			seq, err := newMySQLSequencer(ctx, *mySQLURI, 1000, 0, 0)
+			seq, err := newMySQLSequencer(ctx, *mySQLURI, 1000, 0, 0, 0)
 			if err != nil {
 				t.Fatalf("newMySQLSequencer: %v", err)
 			}
@@ -360,7 +398,7 @@ func TestMySQLSequencerPushback(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			mustDropTables(t, ctx)
 
-			seq, err := newMySQLSequencer(ctx, *mySQLURI, test.threshold, 0, 0)
+			seq, err := newMySQLSequencer(ctx, *mySQLURI, test.threshold, 0, 0, 0)
 			if err != nil {
 				t.Fatalf("newMySQLSequencer: %v", err)
 			}
@@ -394,7 +432,7 @@ func TestMySQLSequencerRoundTrip(t *testing.T) {
 	// Clean tables in case there's already something in there.
 	mustDropTables(t, ctx)
 
-	s, err := newMySQLSequencer(ctx, *mySQLURI, 1000, 0, 0)
+	s, err := newMySQLSequencer(ctx, *mySQLURI, 1000, 0, 0, 0)
 	if err != nil {
 		t.Fatalf("newMySQLSequencer: %v", err)
 	}
@@ -517,7 +555,7 @@ func TestMySQLSequencerAssignEntriesBatchSplitting(t *testing.T) {
 			// Clean tables in case there's already something in there.
 			mustDropTables(t, ctx)
 
-			seq, err := newMySQLSequencer(ctx, *mySQLURI, uint64(test.numEntries+1), 0, 0)
+			seq, err := newMySQLSequencer(ctx, *mySQLURI, uint64(test.numEntries+1), 0, 0, 0)
 			if err != nil {
 				t.Fatalf("newMySQLSequencer: %v", err)
 			}
@@ -807,7 +845,7 @@ func TestPublishTree(t *testing.T) {
 			// Clean tables in case there's already something in there.
 			mustDropTables(t, ctx)
 
-			s, err := newMySQLSequencer(ctx, *mySQLURI, 1000, 0, 0)
+			s, err := newMySQLSequencer(ctx, *mySQLURI, 1000, 0, 0, 0)
 			if err != nil {
 				t.Fatalf("newMySQLSequencer: %v", err)
 			}
@@ -877,7 +915,7 @@ func TestGarbageCollect(t *testing.T) {
 	batchSize := uint64(60000)
 	integrateEvery := uint64(31234)
 
-	s, err := newMySQLSequencer(ctx, *mySQLURI, batchSize, 0, 0)
+	s, err := newMySQLSequencer(ctx, *mySQLURI, batchSize, 0, 0, 0)
 	if err != nil {
 		t.Fatalf("newMySQLSequencer: %v", err)
 	}
@@ -996,7 +1034,7 @@ func TestGarbageCollectOption(t *testing.T) {
 			// Clean tables in case there's already something in there.
 			mustDropTables(t, ctx)
 
-			s, err := newMySQLSequencer(ctx, *mySQLURI, batchSize, 0, 0)
+			s, err := newMySQLSequencer(ctx, *mySQLURI, batchSize, 0, 0, 0)
 			if err != nil {
 				t.Fatalf("newMySQLSequencer: %v", err)
 			}
