@@ -79,6 +79,11 @@ type AntispamOpts struct {
 	// If zero, the database/sql default is used (currently 2).
 	// If negative, no idle connections are kept, so every query opens a new connection.
 	MaxIdleConns int
+	// ConnMaxIdleTime is the maximum time a connection may sit idle in the antispam MySQL connection pool.
+	// If zero or negative, idle connections are kept regardless of how long they sit idle.
+	// Set it a few seconds below MySQL's wait_timeout, and below the idle timeout of any proxy
+	// in between, so that the pool closes idle connections before the server or proxy does.
+	ConnMaxIdleTime time.Duration
 }
 
 type AntispamStorage struct {
@@ -124,6 +129,8 @@ func NewAntispam(ctx context.Context, dsn string, opts AntispamOpts) (*AntispamS
 	if opts.MaxIdleConns != 0 {
 		dbPool.SetMaxIdleConns(opts.MaxIdleConns)
 	}
+
+	dbPool.SetConnMaxIdleTime(opts.ConnMaxIdleTime)
 
 	if err := dbPool.Ping(); err != nil {
 		_ = dbPool.Close()

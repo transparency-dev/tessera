@@ -232,6 +232,43 @@ func TestAntispamIdleConnections(t *testing.T) {
 	}
 }
 
+// TestAntispamConnMaxIdleTime checks that antispam storage created with a
+// ConnMaxIdleTime closes connections that sit idle for longer than that, and
+// that one created without it keeps them.
+func TestAntispamConnMaxIdleTime(t *testing.T) {
+	ctx := context.Background()
+	if canSkipMySQLTest(t, ctx) {
+		slog.WarnContext(ctx, "MySQL not available, skipping", slog.String("name", t.Name()))
+		t.Skip("MySQL not available, skipping test")
+	}
+
+	unset, err := NewAntispam(ctx, *mySQLURI, AntispamOpts{})
+	if err != nil {
+		t.Fatalf("NewAntispam: %v", err)
+	}
+	t.Cleanup(func() { _ = unset.dbPool.Close() })
+	set, err := NewAntispam(ctx, *mySQLURI, AntispamOpts{ConnMaxIdleTime: time.Second})
+	if err != nil {
+		t.Fatalf("NewAntispam: %v", err)
+	}
+	t.Cleanup(func() { _ = set.dbPool.Close() })
+	idle := set.dbPool.Stats().Idle
+	if idle == 0 {
+		t.Fatal("pool has no idle connections")
+	}
+
+	// database/sql looks for expired idle connections once a second, so it closes them within 2s.
+	for deadline := time.Now().Add(10 * time.Second); set.dbPool.Stats().MaxIdleTimeClosed < int64(idle) && time.Now().Before(deadline); {
+		time.Sleep(100 * time.Millisecond)
+	}
+	if closed := set.dbPool.Stats().MaxIdleTimeClosed; closed != int64(idle) {
+		t.Errorf("with ConnMaxIdleTime set, %d of %d idle connections were closed, want all", closed, idle)
+	}
+	if closed := unset.dbPool.Stats().MaxIdleTimeClosed; closed != 0 {
+		t.Errorf("without ConnMaxIdleTime, %d idle connections were closed, want none", closed)
+	}
+}
+
 func TestAntispamClose(t *testing.T) {
 	ctx := t.Context()
 	if canSkipMySQLTest(t, ctx) {
