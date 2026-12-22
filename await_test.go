@@ -16,6 +16,7 @@ package tessera
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"fmt"
@@ -36,14 +37,16 @@ func TestAwait(t *testing.T) {
 	t.Parallel()
 	testTimeout := 100 * time.Millisecond
 	testCases := []struct {
-		desc    string
-		fIndex  uint64
-		fErr    error
-		fDelay  time.Duration
-		cpBody  []byte
-		cpErr   error
-		cpDelay time.Duration
-		wantErr bool
+		desc         string
+		fIndex       uint64
+		fErr         error
+		fDelay       time.Duration
+		cpBody       []byte
+		cpErr        error
+		cpDelays     []time.Duration
+		pollPeriod   time.Duration
+		awaitTimeout time.Duration
+		wantErr      bool
 	}{
 		{
 			desc:    "future error",
@@ -78,34 +81,34 @@ func TestAwait(t *testing.T) {
 			wantErr: true,
 		},
 		{
-			desc:    "checkpoint takes too long",
-			fIndex:  2,
-			fErr:    nil,
-			fDelay:  0,
-			cpBody:  []byte("origin\n3\nthisisdefinitelyahash\n"),
-			cpErr:   nil,
-			cpDelay: testTimeout,
-			wantErr: true,
+			desc:     "checkpoint takes too long",
+			fIndex:   2,
+			fErr:     nil,
+			fDelay:   0,
+			cpBody:   []byte("origin\n3\nthisisdefinitelyahash\n"),
+			cpErr:    nil,
+			cpDelays: []time.Duration{testTimeout},
+			wantErr:  true,
 		},
 		{
-			desc:    "checkpoint takes a few polls then returns",
-			fIndex:  2,
-			fErr:    nil,
-			fDelay:  0,
-			cpBody:  []byte("origin\n3\nqINS1GRFhWHwdkUeqLEoP4yEMkTBBzxBkGwGQlVlVcs=\n"),
-			cpErr:   nil,
-			cpDelay: 40 * time.Millisecond,
-			wantErr: false,
+			desc:     "checkpoint takes a few polls then returns",
+			fIndex:   2,
+			fErr:     nil,
+			fDelay:   0,
+			cpBody:   []byte("origin\n3\nqINS1GRFhWHwdkUeqLEoP4yEMkTBBzxBkGwGQlVlVcs=\n"),
+			cpErr:    nil,
+			cpDelays: []time.Duration{40 * time.Millisecond},
+			wantErr:  false,
 		},
 		{
-			desc:    "checkpoint takes a few polls then fails",
-			fIndex:  2,
-			fErr:    nil,
-			fDelay:  0,
-			cpBody:  nil,
-			cpErr:   errors.New("sorry but the checkpoint is in another castle"),
-			cpDelay: 40 * time.Millisecond,
-			wantErr: true,
+			desc:     "checkpoint takes a few polls then fails",
+			fIndex:   2,
+			fErr:     nil,
+			fDelay:   0,
+			cpBody:   nil,
+			cpErr:    errors.New("sorry but the checkpoint is in another castle"),
+			cpDelays: []time.Duration{40 * time.Millisecond},
+			wantErr:  true,
 		},
 		{
 			desc:    "checkpoint is garbled - no newlines",
@@ -125,39 +128,78 @@ func TestAwait(t *testing.T) {
 			cpErr:   nil,
 			wantErr: true,
 		},
+		{
+			desc:         "checkpoint read hangs once then recovers",
+			fIndex:       2,
+			cpBody:       []byte("origin\n3\nqINS1GRFhWHwdkUeqLEoP4yEMkTBBzxBkGwGQlVlVcs=\n"),
+			cpDelays:     []time.Duration{time.Hour, 0},
+			awaitTimeout: 10 * time.Second,
+			wantErr:      false,
+		},
+		{
+			desc:         "checkpoint read hangs repeatedly",
+			fIndex:       2,
+			cpBody:       []byte("origin\n3\nqINS1GRFhWHwdkUeqLEoP4yEMkTBBzxBkGwGQlVlVcs=\n"),
+			cpDelays:     []time.Duration{time.Hour},
+			awaitTimeout: 2 * time.Hour,
+			wantErr:      true,
+		},
+		{
+			desc:         "checkpoint read timeout scales with pollPeriod",
+			fIndex:       2,
+			cpBody:       []byte("origin\n3\nqINS1GRFhWHwdkUeqLEoP4yEMkTBBzxBkGwGQlVlVcs=\n"),
+			cpDelays:     []time.Duration{2500 * time.Millisecond},
+			pollPeriod:   time.Second,
+			awaitTimeout: 10 * time.Second,
+			wantErr:      false,
+		},
 	}
 	for _, tC := range testCases {
 		t.Run(tC.desc, func(t *testing.T) {
 			t.Parallel()
-			// Await will time out via this context, causing tests to fail
-			// if the integration condition is never reached.
-			ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
-			defer cancel()
+			synctest.Test(t, func(t *testing.T) {
+				pollPeriod := cmp.Or(tC.pollPeriod, 10*time.Millisecond)
+				awaitTimeout := cmp.Or(tC.awaitTimeout, testTimeout)
 
-			readCheckpoint := func(ctx context.Context) ([]byte, error) {
-				<-time.After(tC.cpDelay)
-				return tC.cpBody, tC.cpErr
-			}
-			awaiter := NewPublicationAwaiter(ctx, readCheckpoint, 10*time.Millisecond)
+				// Await will time out via this context, causing tests to fail
+				// if the integration condition is never reached.
+				ctx, cancel := context.WithTimeout(t.Context(), awaitTimeout)
+				defer cancel()
 
-			future := func() (Index, error) {
-				<-time.After(tC.fDelay)
-				return Index{Index: tC.fIndex}, tC.fErr
-			}
-			i, cp, err := awaiter.Await(ctx, future)
-			if gotErr := err != nil; gotErr != tC.wantErr {
-				t.Fatalf("gotErr != wantErr (%t != %t): %v", gotErr, tC.wantErr, err)
-			}
-			if err != nil {
-				// Everything after here tests successful Await
-				return
-			}
-			if i.Index != tC.fIndex {
-				t.Errorf("expected index %d but got %d", tC.fIndex, i.Index)
-			}
-			if !bytes.Equal(cp, tC.cpBody) {
-				t.Errorf("expected checkpoint %q but got %q", tC.cpBody, cp)
-			}
+				var cpCalls int
+				readCheckpoint := func(ctx context.Context) ([]byte, error) {
+					if len(tC.cpDelays) > 0 {
+						delay := tC.cpDelays[min(cpCalls, len(tC.cpDelays)-1)]
+						cpCalls++
+						select {
+						case <-ctx.Done():
+							return nil, ctx.Err()
+						case <-time.After(delay):
+						}
+					}
+					return tC.cpBody, tC.cpErr
+				}
+				awaiter := NewPublicationAwaiter(t.Context(), readCheckpoint, pollPeriod)
+
+				future := func() (Index, error) {
+					<-time.After(tC.fDelay)
+					return Index{Index: tC.fIndex}, tC.fErr
+				}
+				i, cp, err := awaiter.Await(ctx, future)
+				if gotErr := err != nil; gotErr != tC.wantErr {
+					t.Fatalf("gotErr != wantErr (%t != %t): %v", gotErr, tC.wantErr, err)
+				}
+				if err != nil {
+					// Everything after here tests successful Await
+					return
+				}
+				if i.Index != tC.fIndex {
+					t.Errorf("expected index %d but got %d", tC.fIndex, i.Index)
+				}
+				if !bytes.Equal(cp, tC.cpBody) {
+					t.Errorf("expected checkpoint %q but got %q", tC.cpBody, cp)
+				}
+			})
 		})
 	}
 }

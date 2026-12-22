@@ -29,6 +29,13 @@ import (
 	"go.opentelemetry.io/otel/trace"
 )
 
+const (
+	// minReadCheckpointTimeout is the minimum context timeout applied to each
+	// readCheckpoint call in pollLoop, preventing a hung backend read from
+	// stalling the poll loop indefinitely.
+	minReadCheckpointTimeout = 2 * time.Second
+)
+
 // NewPublicationAwaiter provides a PublicationAwaiter that can be cancelled
 // using the provided context. The PublicationAwaiter will poll every `pollPeriod`
 // to fetch checkpoints using the `readCheckpoint` function.
@@ -122,6 +129,7 @@ func (a *PublicationAwaiter) pollLoop(ctx context.Context, readCheckpoint func(c
 		cpErr  error
 		cpSize uint64
 	)
+	readTimeout := max(3*pollPeriod, minReadCheckpointTimeout)
 	for done := false; !done; {
 		done, _ = otel.Trace(ctx, "tessera.awaiter.pollLoopIteration", tracer, func(ctx context.Context, span trace.Span) (bool, error) {
 
@@ -135,7 +143,9 @@ func (a *PublicationAwaiter) pollLoop(ctx context.Context, readCheckpoint func(c
 				ctxDone = true
 			case <-time.After(pollPeriod):
 				span.AddEvent("tessera.wake")
-				cp, cpErr = readCheckpoint(ctx)
+				pollCtx, cancel := context.WithTimeout(ctx, readTimeout)
+				cp, cpErr = readCheckpoint(pollCtx)
+				cancel()
 				switch {
 				case errors.Is(cpErr, os.ErrNotExist):
 					// The log has not published a checkpoint yet. This is not an error,
