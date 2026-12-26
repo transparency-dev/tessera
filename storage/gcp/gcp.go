@@ -134,6 +134,9 @@ type sequencer interface {
 	currentTree(ctx context.Context) (uint64, []byte, error)
 	// nextIndex returns the next available index in the log.
 	nextIndex(ctx context.Context) (uint64, error)
+	// raiseNextIndex raises the next index to the integrated tree size, if it's lower, and returns the
+	// size it raised it to, or 0 if it didn't.
+	raiseNextIndex(ctx context.Context) (uint64, error)
 	// publishCheckpoint coordinates the publication of new checkpoints based on the current integrated tree.
 	publishCheckpoint(ctx context.Context, minStaleActive, minStaleRepub time.Duration, f func(ctx context.Context, size uint64, root []byte) error) (time.Time, error)
 	// garbageCollect coordinates the removal of unneeded partial tiles/entry bundles for the provided tree size, up to a maximum number of deletes per invocation.
@@ -296,6 +299,13 @@ func (s *Storage) newAppender(ctx context.Context, o objStore, seq *spannerCoord
 	}()
 	if opts.CheckpointInterval() < minCheckpointInterval {
 		return nil, nil, fmt.Errorf("requested CheckpointInterval (%v) is less than minimum permitted %v", opts.CheckpointInterval(), minCheckpointInterval)
+	}
+	raisedTo, err := seq.raiseNextIndex(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	if raisedTo > 0 {
+		slog.WarnContext(ctx, "Raised the next index to the tree size left by a migration. If that migration didn't finish, finish it before adding entries.", slog.Uint64("size", raisedTo))
 	}
 
 	a := &Appender{
@@ -1230,6 +1240,39 @@ func (s *spannerCoordinator) nextIndex(ctx context.Context) (uint64, error) {
 	return uint64(nextSeq), nil
 }
 
+// raiseNextIndex raises SeqCoord.next to IntCoord.seq, if it's lower, so that an appender doesn't
+// assign indices the tree already holds, and returns the size it raised it to, or 0. A migration
+// integrates entries without sequencing them.
+func (s *spannerCoordinator) raiseNextIndex(ctx context.Context) (uint64, error) {
+	// Read the tree size outside the transaction, so as not to contend with integration. The tree
+	// only grows, so a stale size is safe.
+	size, _, err := s.currentTree(ctx)
+	if err != nil {
+		return 0, fmt.Errorf("failed to raise SeqCoord.next: %v", err)
+	}
+	var raisedTo uint64
+	_, err = s.dbPool.ReadWriteTransactionWithOptions(ctx, func(ctx context.Context, txn *spanner.ReadWriteTransaction) error {
+		raisedTo = 0
+		row, err := txn.ReadRowWithOptions(ctx, s.table("SeqCoord"), spanner.Key{0}, []string{"next"}, &spanner.ReadOptions{LockHint: spannerpb.ReadRequest_LOCK_HINT_EXCLUSIVE})
+		if err != nil {
+			return fmt.Errorf("failed to read SeqCoord: %w", err)
+		}
+		var next int64 // Spanner doesn't support uint64
+		if err := row.Columns(&next); err != nil {
+			return fmt.Errorf("failed to parse SeqCoord: %v", err)
+		}
+		if uint64(next) >= size {
+			return nil
+		}
+		raisedTo = size
+		return txn.BufferWrite([]*spanner.Mutation{spanner.Update(s.table("SeqCoord"), []string{"id", "next"}, []any{0, int64(size)})})
+	}, spanner.TransactionOptions{TransactionTag: "tessera.op=raiseNextIndex"})
+	if err != nil {
+		return 0, fmt.Errorf("failed to raise SeqCoord.next: %v", err)
+	}
+	return raisedTo, nil
+}
+
 // publishCheckpoint checks when the last checkpoint was published, and if appropriate, calls the provided
 // function to publish a new one.
 //
@@ -1923,6 +1966,11 @@ func (m *MigrationStorage) AwaitIntegration(ctx context.Context, sourceSize uint
 				slog.WarnContext(ctx, "integrate failed", slog.Any("error", err))
 			}
 			if newSize == sourceSize {
+				// Leave the next index at the tree size, so that an appender can take over.
+				if _, err := m.sequencer.raiseNextIndex(ctx); err != nil {
+					slog.WarnContext(ctx, "raiseNextIndex failed", slog.Any("error", err))
+					continue
+				}
 				slog.InfoContext(ctx, "Integrated", slog.Uint64("newSize", newSize), slog.String("newRoot", fmt.Sprintf("%x", newRoot)))
 				return newRoot, nil
 			}
