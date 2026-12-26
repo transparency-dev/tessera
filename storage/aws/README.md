@@ -57,6 +57,16 @@ Two experimental implementations have been tested which uses either Aurora MySQL
 or a local bbolt database to store the `<identity_hash>` --> `sequence` mapping.
 They work well, but call for further stress testing and cost analysis.
 
+## S3 permissions
+
+The log needs `s3:GetObject`, `s3:PutObject` and `s3:DeleteObject` on the objects in its bucket, and
+`s3:ListBucket` on the bucket itself.
+
+Clients which read the log directly from S3 need only `s3:GetObject`. Without `s3:ListBucket`, however, S3 answers
+403 rather than 404 for an object which doesn't exist, such as a partial tile or entry bundle which garbage collection
+has deleted. Tessera's `HTTPFetcher` falls back to the full resource on either answer, but other clients may rely on
+the 404. Granting clients `s3:ListBucket` gives them that, but also lets them list everything in the bucket.
+
 ## Compatibility
 
 This storage implementation is intended to be used with AWS services.

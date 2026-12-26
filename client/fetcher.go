@@ -61,7 +61,9 @@ func (h *HTTPFetcher) SetAuthorizationHeader(v string) {
 	h.authHeader = v
 }
 
-func (h HTTPFetcher) fetch(ctx context.Context, p string) ([]byte, error) {
+// fetch returns the resource at the provided path, or a wrapped os.ErrNotExist if the server says it doesn't exist.
+// partial should be true for a partial tile or entry bundle, for which a 403 is taken to mean that too.
+func (h HTTPFetcher) fetch(ctx context.Context, p string, partial bool) ([]byte, error) {
 	u, err := h.rootURL.Parse(p)
 	if err != nil {
 		return nil, fmt.Errorf("invalid URL: %v", err)
@@ -85,7 +87,13 @@ func (h HTTPFetcher) fetch(ctx context.Context, p string) ([]byte, error) {
 			slog.ErrorContext(ctx, "resp.Body.Close", slog.Any("error", err))
 		}
 	}()
-	switch r.StatusCode {
+	status := r.StatusCode
+	if partial && status == http.StatusForbidden {
+		// S3 answers 403, not 404, for a missing object if the reader isn't allowed to list the bucket.
+		// A partial resource may be deleted once the full one exists, so treat a 403 for one as a 404.
+		status = http.StatusNotFound
+	}
+	switch status {
 	case http.StatusOK:
 		// All good, continue below
 	case http.StatusNotFound:
@@ -98,18 +106,18 @@ func (h HTTPFetcher) fetch(ctx context.Context, p string) ([]byte, error) {
 }
 
 func (h HTTPFetcher) ReadCheckpoint(ctx context.Context) ([]byte, error) {
-	return h.fetch(ctx, layout.CheckpointPath)
+	return h.fetch(ctx, layout.CheckpointPath, false)
 }
 
 func (h HTTPFetcher) ReadTile(ctx context.Context, l, i uint64, p uint8) ([]byte, error) {
 	return fetcher.PartialOrFullResource(ctx, p, func(ctx context.Context, p uint8) ([]byte, error) {
-		return h.fetch(ctx, layout.TilePath(l, i, p))
+		return h.fetch(ctx, layout.TilePath(l, i, p), p > 0)
 	})
 }
 
 func (h HTTPFetcher) ReadEntryBundle(ctx context.Context, i uint64, p uint8) ([]byte, error) {
 	return fetcher.PartialOrFullResource(ctx, p, func(ctx context.Context, p uint8) ([]byte, error) {
-		return h.fetch(ctx, layout.EntriesPath(i, p))
+		return h.fetch(ctx, layout.EntriesPath(i, p), p > 0)
 	})
 }
 
