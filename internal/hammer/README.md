@@ -32,6 +32,7 @@ go run ./internal/hammer \
 For a headless write-only example that could be used for integration tests, this command attempts to write 2500 leaves within 1 minute.
 If the target number of leaves is reached then it exits successfully.
 If the timeout of 1 minute is reached first, then it exits with an exit code of 1.
+Add `--exit_on_error` to also exit with an exit code of 1 on the first read or write error, other than pushback (a 429, 502, 503 or 504 response to a write).
 
 ```shell
 go run ./internal/hammer \
