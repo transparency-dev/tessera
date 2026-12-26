@@ -44,9 +44,10 @@ func NewMigrationTarget(ctx context.Context, d Driver, opts *MigrationOptions) (
 		return nil, fmt.Errorf("failed to init MigrationTarget lifecycle: %v", err)
 	}
 	return &MigrationTarget{
-		writer:    mw,
-		reader:    r,
-		followers: opts.followers,
+		writer:     mw,
+		reader:     r,
+		followers:  opts.followers,
+		leafHasher: opts.bundleLeafHasher,
 	}, nil
 }
 
@@ -93,9 +94,10 @@ func (o *MigrationOptions) WithAntispam(as Antispam) *MigrationOptions {
 
 // MigrationTarget handles the process of migrating/importing a source log into a Tessera instance.
 type MigrationTarget struct {
-	writer    migrate.MigrationWriter
-	reader    LogReader
-	followers []Follower
+	writer     migrate.MigrationWriter
+	reader     LogReader
+	followers  []Follower
+	leafHasher func([]byte) ([][]byte, error)
 }
 
 // Migrate performs the work of importing a source log into the local Tessera instance.
@@ -107,8 +109,11 @@ type MigrationTarget struct {
 // An error will be returned if there is an unrecoverable problem encountered during the migration
 // process, or if, once all entries have been copied and integrated into the local tree, the local
 // root hash does not match the provided sourceRoot.
+//
+// If the source log grows and deletes its partial entry bundle for sourceSize before that has been copied, an
+// error will be returned. Calling Migrate again with a more recent size and root will continue the migration.
 func (mt *MigrationTarget) Migrate(ctx context.Context, numWorkers uint, sourceSize uint64, sourceRoot []byte, getEntries client.EntryBundleFetcherFunc) error {
-	c, err := newCopier(numWorkers, mt.writer.SetEntryBundle, getEntries)
+	c, err := newCopier(numWorkers, mt.writer.SetEntryBundle, getEntries, mt.leafHasher)
 	if err != nil {
 		return err
 	}

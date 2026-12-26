@@ -23,7 +23,9 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/transparency-dev/tessera/api/layout"
 	"github.com/transparency-dev/tessera/client"
+	"github.com/transparency-dev/tessera/ctonly"
 	"github.com/transparency-dev/tessera/internal/migrate"
 )
 
@@ -37,11 +39,15 @@ func (d *fakeMigrationDriver) MigrationWriter(context.Context, *MigrationOptions
 }
 
 type fakeMigrationWriter struct {
+	setEntryBundleFunc   func(ctx context.Context, idx uint64, partial uint8, bundle []byte) error
 	awaitIntegrationFunc func(ctx context.Context, size uint64) ([]byte, error)
 	sizeFunc             func(ctx context.Context) (uint64, error)
 }
 
-func (w *fakeMigrationWriter) SetEntryBundle(context.Context, uint64, uint8, []byte) error {
+func (w *fakeMigrationWriter) SetEntryBundle(ctx context.Context, idx uint64, partial uint8, bundle []byte) error {
+	if w.setEntryBundleFunc != nil {
+		return w.setEntryBundleFunc(ctx, idx, partial, bundle)
+	}
 	return nil
 }
 
@@ -227,7 +233,7 @@ func TestMigrate_CallerCancelWhileAwaitingFollower(t *testing.T) {
 		getEntries := func(context.Context, uint64, uint8) ([]byte, error) {
 			return []byte("bundle"), nil
 		}
-		if err := mt.Migrate(callCtx, 1, 10, sourceRoot, getEntries); !errors.Is(err, context.DeadlineExceeded) {
+		if err := mt.Migrate(callCtx, 1, layout.EntryBundleWidth, sourceRoot, getEntries); !errors.Is(err, context.DeadlineExceeded) {
 			t.Errorf("Migrate() = %v, want error wrapping %v", err, context.DeadlineExceeded)
 		}
 	})
@@ -250,5 +256,63 @@ func TestMigrate_ZeroWorkersReturnsError(t *testing.T) {
 
 	if err := mt.Migrate(ctx, 0, 10, make([]byte, 32), nil); err == nil {
 		t.Fatal("Migrate() = nil, want error")
+	}
+}
+
+// TestMigrate_PartialBundleSize checks that Migrate only stores a partial entry
+// bundle which has the right number of entries. If the source log has grown and
+// deleted the partial bundle, a fetcher returns the full one instead.
+func TestMigrate_PartialBundleSize(t *testing.T) {
+	const sourceSize = 10
+	for _, format := range []struct {
+		name  string
+		opts  *MigrationOptions
+		entry []byte
+	}{
+		{name: "tlog-tiles", opts: NewMigrationOptions(), entry: NewEntry([]byte("entry")).MarshalBundleData(0)},
+		{name: "static-ct", opts: NewMigrationOptions().WithCTLayout(), entry: ctonly.Entry{Certificate: []byte("cert")}.LeafData(0)},
+	} {
+		for _, tc := range []struct {
+			name    string
+			entries int
+			wantErr bool
+		}{
+			{name: "partial bundle", entries: sourceSize},
+			{name: "full bundle instead", entries: layout.EntryBundleWidth, wantErr: true},
+			{name: "too few entries", entries: sourceSize - 1, wantErr: true},
+		} {
+			t.Run(format.name+"/"+tc.name, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					fetched, stored := 0, 0
+					getEntries := func(context.Context, uint64, uint8) ([]byte, error) {
+						fetched++
+						return bytes.Repeat(format.entry, tc.entries), nil
+					}
+					mt, err := NewMigrationTarget(t.Context(), &fakeMigrationDriver{
+						writer: &fakeMigrationWriter{
+							setEntryBundleFunc: func(context.Context, uint64, uint8, []byte) error {
+								stored++
+								return nil
+							},
+						},
+						reader: &fakeLogReader{},
+					}, format.opts)
+					if err != nil {
+						t.Fatalf("NewMigrationTarget: %v", err)
+					}
+
+					err = mt.Migrate(t.Context(), 1, sourceSize, nil, getEntries)
+					if gotErr := err != nil; gotErr != tc.wantErr {
+						t.Errorf("Migrate() = %v, want error: %t", err, tc.wantErr)
+					}
+					if gotStored := stored > 0; gotStored == tc.wantErr {
+						t.Errorf("bundle with %d entries stored: %t, want %t", tc.entries, gotStored, !tc.wantErr)
+					}
+					if fetched != 1 {
+						t.Errorf("bundle fetched %d times, want 1", fetched)
+					}
+				})
+			})
+		}
 	}
 }

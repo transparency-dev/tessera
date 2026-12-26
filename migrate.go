@@ -31,13 +31,16 @@ import (
 type setEntryBundleFunc func(ctx context.Context, index uint64, partial uint8, bundle []byte) error
 
 // newCopier returns a copier that copies up to numWorkers entry bundles concurrently.
-func newCopier(numWorkers uint, setEntryBundle setEntryBundleFunc, getEntryBundle client.EntryBundleFetcherFunc) (*copier, error) {
+//
+// leafHasher returns the leaf hash of each entry in a bundle, and is used to check the size of partial bundles.
+func newCopier(numWorkers uint, setEntryBundle setEntryBundleFunc, getEntryBundle client.EntryBundleFetcherFunc, leafHasher func([]byte) ([][]byte, error)) (*copier, error) {
 	if numWorkers == 0 {
 		return nil, errors.New("numWorkers must be at least 1")
 	}
 	return &copier{
 		setEntryBundle: setEntryBundle,
 		getEntryBundle: getEntryBundle,
+		leafHasher:     leafHasher,
 		todo:           make(chan bundle, numWorkers),
 	}, nil
 }
@@ -46,6 +49,7 @@ func newCopier(numWorkers uint, setEntryBundle setEntryBundleFunc, getEntryBundl
 type copier struct {
 	setEntryBundle setEntryBundleFunc
 	getEntryBundle client.EntryBundleFetcherFunc
+	leafHasher     func([]byte) ([][]byte, error)
 
 	// todo contains work items to be completed.
 	todo chan bundle
@@ -105,15 +109,19 @@ func (m *copier) populateWork(ctx context.Context, from, treeSize uint64) error 
 	slog.InfoContext(ctx, "Spans for entry range", slog.Uint64("from", from), slog.Uint64("to", treeSize))
 	defer close(m.todo)
 
-	for ri := range layout.Range(from, treeSize-from, treeSize) {
-		// select picks randomly when both cases are ready, so check for cancellation first.
-		if err := context.Cause(ctx); err != nil {
-			return err
-		}
-		select {
-		case m.todo <- bundle{Index: ri.Index, Partial: ri.Partial}:
-		case <-ctx.Done():
-			return context.Cause(ctx)
+	// Copy the partial bundle first, if there is one, as the source log may delete it when it grows.
+	partialFrom := max(from, treeSize-treeSize%layout.EntryBundleWidth)
+	for _, r := range []struct{ from, to uint64 }{{partialFrom, treeSize}, {from, partialFrom}} {
+		for ri := range layout.Range(r.from, r.to-r.from, treeSize) {
+			// select picks randomly when both cases are ready, so check for cancellation first.
+			if err := context.Cause(ctx); err != nil {
+				return err
+			}
+			select {
+			case m.todo <- bundle{Index: ri.Index, Partial: ri.Partial}:
+			case <-ctx.Done():
+				return context.Cause(ctx)
+			}
 		}
 	}
 	return nil
@@ -135,6 +143,19 @@ func (m *copier) worker(ctx context.Context) error {
 				wErr := fmt.Errorf("failed to fetch entrybundle %d (p=%d): %v", b.Index, b.Partial, err)
 				slog.InfoContext(ctx, "Fetch error", slog.Any("error", wErr))
 				return 0, wErr
+			}
+			if b.Partial > 0 {
+				// If the source log has deleted the partial bundle because the full one now exists, we'll have been given
+				// the full one. Storing that as the partial bundle would corrupt the target log when it next grows.
+				h, err := m.leafHasher(d)
+				if err != nil {
+					wErr := fmt.Errorf("failed to parse entrybundle %d (p=%d): %v", b.Index, b.Partial, err)
+					slog.InfoContext(ctx, "Parse error", slog.Any("error", wErr))
+					return 0, wErr
+				}
+				if len(h) != int(b.Partial) {
+					return 0, backoff.Permanent(fmt.Errorf("entrybundle %d has %d entries, want %d: if the source log has grown, try again with its latest checkpoint", b.Index, len(h), b.Partial))
+				}
 			}
 			if err := m.setEntryBundle(ctx, b.Index, b.Partial, d); err != nil {
 				wErr := fmt.Errorf("failed to store entrybundle %d (p=%d): %v", b.Index, b.Partial, err)

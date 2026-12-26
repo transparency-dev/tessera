@@ -17,6 +17,7 @@ package tessera
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -25,7 +26,7 @@ import (
 )
 
 func TestNewCopier_ZeroWorkersReturnsError(t *testing.T) {
-	if _, err := newCopier(0, nil, nil); err == nil {
+	if _, err := newCopier(0, nil, nil, nil); err == nil {
 		t.Fatal("newCopier(0, ...) = nil error, want error")
 	}
 }
@@ -41,7 +42,7 @@ func TestCopier_CallerCancelReturnsError(t *testing.T) {
 		cancel()
 		return []byte("bundle"), nil
 	}
-	c, err := newCopier(1, setBundle, getEntries)
+	c, err := newCopier(1, setBundle, getEntries, nil)
 	if err != nil {
 		t.Fatalf("newCopier: %v", err)
 	}
@@ -64,7 +65,7 @@ func TestCopier_WorkerErrorCancelsPopulateAndSiblings(t *testing.T) {
 			<-ctx.Done()
 			return nil, ctx.Err()
 		}
-		c, err := newCopier(2, setBundle, getEntries)
+		c, err := newCopier(2, setBundle, getEntries, nil)
 		if err != nil {
 			t.Fatalf("newCopier: %v", err)
 		}
@@ -93,4 +94,43 @@ func TestCopier_WorkerErrorCancelsPopulateAndSiblings(t *testing.T) {
 			}
 		}
 	})
+}
+
+// TestCopier_PartialBundleFirst checks that each bundle is copied once, and the
+// partial one first: the source log may delete it when it grows.
+func TestCopier_PartialBundleFirst(t *testing.T) {
+	const w = layout.EntryBundleWidth
+	for _, test := range []struct {
+		name     string
+		from, to uint64
+		want     []bundle
+	}{
+		{name: "partial bundle", to: 2*w + 10, want: []bundle{{2, 10}, {0, 0}, {1, 0}}},
+		{name: "only a partial bundle", to: 10, want: []bundle{{0, 10}}},
+		{name: "no partial bundle", to: 2 * w, want: []bundle{{0, 0}, {1, 0}}},
+		{name: "from within the partial bundle", from: w + 5, to: w + 10, want: []bundle{{1, 10}}},
+		{name: "from within a full bundle", from: 5, to: w + 10, want: []bundle{{1, 10}, {0, 0}}},
+		{name: "nothing to copy", from: w + 10, to: w + 10},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var got []bundle
+			getEntries := func(_ context.Context, index uint64, partial uint8) ([]byte, error) {
+				got = append(got, bundle{Index: index, Partial: partial})
+				return make([]byte, partial), nil
+			}
+			setBundle := func(context.Context, uint64, uint8, []byte) error { return nil }
+			// A bundle here is one byte per entry.
+			hasher := func(b []byte) ([][]byte, error) { return make([][]byte, len(b)), nil }
+			c, err := newCopier(1, setBundle, getEntries, hasher)
+			if err != nil {
+				t.Fatalf("newCopier: %v", err)
+			}
+			if err := c.Copy(t.Context(), test.from, test.to); err != nil {
+				t.Fatalf("Copy: %v", err)
+			}
+			if !slices.Equal(got, test.want) {
+				t.Errorf("copied bundles %v, want %v", got, test.want)
+			}
+		})
+	}
 }
