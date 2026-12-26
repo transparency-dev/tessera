@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"strings"
 	"time"
 
 	"log/slog"
@@ -147,7 +148,7 @@ func verifierFromFlags(ctx context.Context) note.Verifier {
 		slog.ErrorContext(ctx, "Failed to read verifier from", slog.String("pubkey", *pubKey), slog.Any("error", err))
 		os.Exit(1)
 	}
-	v, err := f_note.NewVerifier(string(b))
+	v, err := f_note.NewVerifier(strings.TrimSpace(string(b)))
 	if err != nil {
 		slog.ErrorContext(ctx, "Invalid verifier in", slog.String("pubkey", *pubKey), slog.Any("error", err))
 		os.Exit(1)
