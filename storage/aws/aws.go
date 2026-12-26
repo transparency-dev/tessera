@@ -1701,8 +1701,15 @@ func (s *s3Storage) deleteObjectsWithPrefix(ctx context.Context, objPrefix strin
 			slog.DebugContext(ctx, "Deleting object", slog.String("key", *k.Key))
 			di.Delete.Objects = append(di.Delete.Objects, types.ObjectIdentifier{Key: k.Key})
 		}
-		if _, err := s.s3Client.DeleteObjects(ctx, di); err != nil {
+		r, err := s.s3Client.DeleteObjects(ctx, di)
+		if err != nil {
 			return fmt.Errorf("failed to delete objects: %v", err)
+		}
+		// S3 returns success even when it couldn't delete some of the objects, and
+		// lists those in the response.
+		if n := len(r.Errors); n > 0 {
+			e := r.Errors[0]
+			return fmt.Errorf("failed to delete %d of %d objects with prefix %q, first %q: %s: %s", n, len(l.Contents), objPrefix, aws.ToString(e.Key), aws.ToString(e.Code), aws.ToString(e.Message))
 		}
 		return nil
 	})

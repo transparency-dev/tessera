@@ -35,6 +35,7 @@ import (
 	"os"
 	"reflect"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -1295,17 +1296,23 @@ func TestSetObjectIfNoneMatchBucketPrefixIdempotentRecovery(t *testing.T) {
 // bundles never had a partial, so garbage collection often asks for a prefix
 // that matches nothing; that must succeed without sending a DeleteObjects
 // request, or garbage collection fails on every run (#1179).
+//
+// Also like S3, the server returns 200 when it can't delete some of the objects,
+// and lists those in the response. That must be an error, or garbage collection
+// moves on and never deletes them.
 func TestDeleteObjectsWithPrefix(t *testing.T) {
 	const (
 		bucket = "test-bucket"
 		prefix = "tile/0/000.p/"
 	)
 	for _, test := range []struct {
-		name string
-		keys []string
+		name   string
+		keys   []string
+		denied string // a key which the server refuses to delete
 	}{
 		{name: "no objects"},
 		{name: "partials", keys: []string{"tile/0/000.p/1", "tile/0/000.p/2"}},
+		{name: "one partial not deleted", keys: []string{"tile/0/000.p/1", "tile/0/000.p/2"}, denied: "tile/0/000.p/2"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			var mu sync.Mutex
@@ -1336,12 +1343,17 @@ func TestDeleteObjectsWithPrefix(t *testing.T) {
 						_, _ = fmt.Fprint(w, `<?xml version="1.0" encoding="UTF-8"?><Error><Code>MalformedXML</Code><Message>The XML you provided was not well-formed or did not validate against our published schema</Message></Error>`)
 						return
 					}
+					_, _ = fmt.Fprint(w, `<?xml version="1.0" encoding="UTF-8"?><DeleteResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">`)
 					mu.Lock()
 					for _, o := range req.Objects {
+						if o.Key == test.denied {
+							_, _ = fmt.Fprintf(w, "<Error><Key>%s</Key><Code>AccessDenied</Code><Message>Access Denied</Message></Error>", o.Key)
+							continue
+						}
 						deleted = append(deleted, o.Key)
 					}
 					mu.Unlock()
-					_, _ = fmt.Fprint(w, `<?xml version="1.0" encoding="UTF-8"?><DeleteResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"></DeleteResult>`)
+					_, _ = fmt.Fprint(w, "</DeleteResult>")
 				default:
 					t.Errorf("unexpected request: %s %s", r.Method, r.URL)
 					http.Error(w, "unexpected", http.StatusNotImplemented)
@@ -1356,12 +1368,17 @@ func TestDeleteObjectsWithPrefix(t *testing.T) {
 				Credentials:  credentials.NewStaticCredentialsProvider("test", "test", ""),
 			})
 			s := &s3Storage{s3Client: c, bucket: bucket}
-			if err := s.deleteObjectsWithPrefix(context.Background(), prefix); err != nil {
-				t.Fatalf("deleteObjectsWithPrefix(%q): %v", prefix, err)
+			err := s.deleteObjectsWithPrefix(context.Background(), prefix)
+			if gotErr, wantErr := err != nil, test.denied != ""; gotErr != wantErr {
+				t.Fatalf("deleteObjectsWithPrefix(%q): %v, want error: %t", prefix, err, wantErr)
 			}
+			if err != nil && !strings.Contains(err.Error(), test.denied) {
+				t.Errorf("deleteObjectsWithPrefix(%q): %v, want it to name %q", prefix, err, test.denied)
+			}
+			want := slices.DeleteFunc(slices.Clone(test.keys), func(k string) bool { return k == test.denied })
 			mu.Lock()
 			defer mu.Unlock()
-			if diff := cmp.Diff(test.keys, deleted); diff != "" {
+			if diff := cmp.Diff(want, deleted); diff != "" {
 				t.Errorf("deleted objects mismatch (-want +got):\n%s", diff)
 			}
 		})
