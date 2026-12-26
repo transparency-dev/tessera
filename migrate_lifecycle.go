@@ -31,6 +31,9 @@ import (
 
 // NewMigrationTarget returns a MigrationTarget, which allows a personality to "import" a C2SP
 // tlog-tiles or static-ct compliant log into a Tessera instance.
+//
+// Once ctx is done, the driver releases what it opened for the MigrationTarget, such as database
+// connections, so the MigrationTarget must not be used after that.
 func NewMigrationTarget(ctx context.Context, d Driver, opts *MigrationOptions) (*MigrationTarget, error) {
 	type migrateLifecycle interface {
 		MigrationWriter(context.Context, *MigrationOptions) (migrate.MigrationWriter, LogReader, error)
