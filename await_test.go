@@ -364,3 +364,79 @@ func BenchmarkAwait(b *testing.B) {
 		_, _, _ = a.Await(b.Context(), f)
 	}
 }
+
+// TestAwait_noReadsWhileIdle checks that the PublicationAwaiter reads the
+// checkpoint only while an Await call is waiting for one.
+func TestAwait_noReadsWhileIdle(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var reads atomic.Int64
+		readCheckpoint := func(_ context.Context) ([]byte, error) {
+			reads.Add(1)
+			return []byte("origin\n3\nqINS1GRFhWHwdkUeqLEoP4yEMkTBBzxBkGwGQlVlVcs=\n"), nil
+		}
+		awaiter := NewPublicationAwaiter(t.Context(), readCheckpoint, 10*time.Millisecond)
+
+		time.Sleep(time.Second)
+		if n := reads.Load(); n != 0 {
+			t.Errorf("read the checkpoint %d times in 1s with nothing waiting, want 0", n)
+		}
+
+		if _, _, err := awaiter.Await(t.Context(), func() (Index, error) { return Index{Index: 2}, nil }); err != nil {
+			t.Fatalf("Await: %v", err)
+		}
+		after := reads.Load()
+		if after == 0 {
+			t.Errorf("Await returned without the checkpoint being read")
+		}
+
+		time.Sleep(time.Second)
+		if n := reads.Load() - after; n != 0 {
+			t.Errorf("read the checkpoint %d times in the 1s after Await returned, want 0", n)
+		}
+	})
+}
+
+// TestAwait_staleErrorAfterIdle checks that an error read before the awaiter went idle doesn't count
+// against a waiter that arrives after the log has recovered: it still needs two consecutive errors to fail.
+func TestAwait_staleErrorAfterIdle(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var mu sync.Mutex
+		down, failures := false, 0
+		readCheckpoint := func(_ context.Context) ([]byte, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			if down {
+				return nil, errors.New("outage")
+			}
+			if failures > 0 {
+				failures--
+				return nil, errors.New("transient")
+			}
+			return []byte("origin\n10\nqINS1GRFhWHwdkUeqLEoP4yEMkTBBzxBkGwGQlVlVcs=\n"), nil
+		}
+		awaiter := NewPublicationAwaiter(t.Context(), readCheckpoint, 10*time.Millisecond)
+		future := func() (Index, error) { return Index{Index: 5}, nil }
+
+		// During an outage, a waiter fails after two consecutive errors.
+		mu.Lock()
+		down = true
+		mu.Unlock()
+		if _, _, err := awaiter.Await(t.Context(), future); err == nil || err.Error() != "outage" {
+			t.Fatalf("Await during an outage: %v, want the outage error", err)
+		}
+
+		// The outage ends while nothing waits, and the next waiter meets one transient failure.
+		mu.Lock()
+		down, failures = false, 1
+		mu.Unlock()
+		time.Sleep(time.Minute)
+		if _, _, err := awaiter.Await(t.Context(), future); err != nil {
+			t.Errorf("Await after the outage and one transient failure: %v, want success", err)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if failures != 0 {
+			t.Error("the transient failure was never read")
+		}
+	})
+}
