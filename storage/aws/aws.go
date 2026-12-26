@@ -179,6 +179,11 @@ type Config struct {
 	// If zero, the database/sql default is used (currently 2).
 	// If negative, no idle connections are kept, so every query opens a new connection.
 	MaxIdleConns int
+	// ConnMaxIdleTime is the maximum time a connection may sit idle in the MySQL connection pool.
+	// If zero or negative, idle connections are kept regardless of how long they sit idle.
+	// Set it a few seconds below MySQL's wait_timeout, and below the idle timeout of any proxy
+	// in between, so that the pool closes idle connections before the server or proxy does.
+	ConnMaxIdleTime time.Duration
 
 	// HTTPClient will be used for other HTTP requests. If unset, Tessera will use the net/http DefaultClient.
 	HTTPClient *http.Client
@@ -213,7 +218,7 @@ func New(ctx context.Context, cfg Config) (tessera.Driver, error) {
 
 // Appender creates a new tessera.Appender lifecycle object.
 func (s *Storage) Appender(ctx context.Context, opts *tessera.AppendOptions) (*tessera.Appender, tessera.LogReader, error) {
-	seq, err := newMySQLSequencer(ctx, s.cfg.DSN, uint64(opts.PushbackMaxOutstanding()), s.cfg.MaxOpenConns, s.cfg.MaxIdleConns)
+	seq, err := newMySQLSequencer(ctx, s.cfg.DSN, uint64(opts.PushbackMaxOutstanding()), s.cfg.MaxOpenConns, s.cfg.MaxIdleConns, s.cfg.ConnMaxIdleTime)
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to create MySQL sequencer: %v", err)
 	}
@@ -599,7 +604,7 @@ func (s *Storage) MigrationWriter(ctx context.Context, opts *tessera.MigrationOp
 		},
 		entriesPath: opts.EntriesPath(),
 	}
-	seq, err := newMySQLSequencer(ctx, s.cfg.DSN, DefaultPushbackMaxOutstanding, s.cfg.MaxOpenConns, s.cfg.MaxIdleConns)
+	seq, err := newMySQLSequencer(ctx, s.cfg.DSN, DefaultPushbackMaxOutstanding, s.cfg.MaxOpenConns, s.cfg.MaxIdleConns, s.cfg.ConnMaxIdleTime)
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to create MySQL sequencer: %v", err)
 	}
@@ -948,7 +953,7 @@ type mySQLSequencer struct {
 
 // newMySQLSequencer returns a new mysqlSequencer struct which uses the provided
 // DSN for its MySQL connection.
-func newMySQLSequencer(ctx context.Context, dsn string, maxOutstanding uint64, maxOpenConns, maxIdleConns int) (*mySQLSequencer, error) {
+func newMySQLSequencer(ctx context.Context, dsn string, maxOutstanding uint64, maxOpenConns, maxIdleConns int, connMaxIdleTime time.Duration) (*mySQLSequencer, error) {
 	dbPool, err := sql.Open("mysql", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("failed to connect to MySQL db: %v", err)
@@ -961,6 +966,8 @@ func newMySQLSequencer(ctx context.Context, dsn string, maxOutstanding uint64, m
 	if maxIdleConns != 0 {
 		dbPool.SetMaxIdleConns(maxIdleConns)
 	}
+
+	dbPool.SetConnMaxIdleTime(connMaxIdleTime)
 
 	if err := dbPool.Ping(); err != nil {
 		_ = dbPool.Close()
