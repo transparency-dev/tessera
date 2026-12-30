@@ -24,7 +24,3 @@ linters:
         linters:
           - staticcheck
         text: "SA1019"
-      - path: cmd/experimental/migrate/aws/
-        linters:
-          - staticcheck
-        text: "SA1019"
