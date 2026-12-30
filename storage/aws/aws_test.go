@@ -26,7 +26,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"database/sql"
-	"encoding/xml"
 	"errors"
 	"flag"
 	"fmt"
@@ -42,11 +41,9 @@ import (
 
 	"log/slog"
 
-	"github.com/aws/aws-sdk-go-v2/aws"
+	aaws "github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
-	"github.com/aws/aws-sdk-go-v2/service/s3/types"
-	"github.com/aws/smithy-go"
 	"github.com/google/go-cmp/cmp"
 	"github.com/transparency-dev/merkle/rfc6962"
 	"github.com/transparency-dev/tessera"
@@ -55,6 +52,7 @@ import (
 	"github.com/transparency-dev/tessera/ctonly"
 	"github.com/transparency-dev/tessera/fsck"
 	storage "github.com/transparency-dev/tessera/storage/internal"
+	"gocloud.dev/blob"
 	"golang.org/x/mod/sumdb/note"
 )
 
@@ -1137,7 +1135,7 @@ func (m *memObjStore) getObject(_ context.Context, obj string) ([]byte, error) {
 
 	d, ok := m.mem[obj]
 	if !ok {
-		return nil, fmt.Errorf("obj %q not found: %w", obj, &types.NoSuchKey{})
+		return nil, fmt.Errorf("obj %q not found: %w", obj, os.ErrNotExist)
 	}
 	return d, nil
 }
@@ -1167,7 +1165,7 @@ func (m *memObjStore) setObjectIfNoneMatch(_ context.Context, obj string, data [
 
 	d, ok := m.mem[obj]
 	if ok && !bytes.Equal(d, data) {
-		return &smithy.GenericAPIError{Code: "PreconditionFailed"}
+		return fmt.Errorf("precondition failed: object %q already exists with different content", obj)
 	}
 	m.mem[obj] = data
 	return nil
@@ -1215,155 +1213,141 @@ func defaultMerkleLeafHasher(bundle []byte) ([][]byte, error) {
 	return r, nil
 }
 
-// TestSetObjectIfNoneMatchBucketPrefixIdempotentRecovery exercises
-// s3Storage.setObjectIfNoneMatch's precondition-failed recovery path with a
-// non-empty BucketPrefix: the recovery getObject must read <prefix>/<name>,
-// not <prefix>/<prefix>/<name>. setObjectIfNoneMatch and getObject each apply
-// bucketPrefix once, so setObjectIfNoneMatch must hand getObject the
-// unprefixed name. The fake server returns 412 on the write and serves
-// identical bytes at the single-prefixed key, so setObjectIfNoneMatch should
-// return nil (idempotent success).
-func TestSetObjectIfNoneMatchBucketPrefixIdempotentRecovery(t *testing.T) {
-	const (
-		bucket  = "test-bucket"
-		prefix  = "some/prefix"
-		objName = "tile/0/000"
-	)
-	data := []byte("tile-bytes")
-	wantKey := prefix + "/" + objName
-
-	// This fake pins the aws-sdk-go-v2 S3 client's REST-XML wire shape
-	// (path-style requests, XML error bodies). That coupling is deliberate:
-	// the bug under test sits below the objStore interface, so a real
-	// *s3.Client is the only way to exercise it.
-	var mu sync.Mutex
-	var gotReadKey string
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		key := strings.TrimPrefix(r.URL.Path, "/"+bucket+"/")
-		switch r.Method {
-		case http.MethodPut:
-			if key != wantKey {
-				t.Errorf("conditional write PUT key %q, want %q", key, wantKey)
-			}
-			// Conditional write: object already exists, precondition fails.
-			w.Header().Set("Content-Type", "application/xml")
-			w.WriteHeader(http.StatusPreconditionFailed)
-			_, _ = fmt.Fprint(w, `<?xml version="1.0" encoding="UTF-8"?><Error><Code>PreconditionFailed</Code><Message>At least one of the pre-conditions you specified did not hold</Message></Error>`)
-		case http.MethodGet:
-			mu.Lock()
-			gotReadKey = key
-			mu.Unlock()
-			if key != wantKey {
-				w.Header().Set("Content-Type", "application/xml")
-				w.WriteHeader(http.StatusNotFound)
-				_, _ = fmt.Fprint(w, `<?xml version="1.0" encoding="UTF-8"?><Error><Code>NoSuchKey</Code><Message>The specified key does not exist.</Message></Error>`)
-				return
-			}
-			w.Header().Set("Content-Type", "application/octet-stream")
-			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write(data)
-		default:
-			t.Errorf("unexpected request: %s %s", r.Method, r.URL)
-			http.Error(w, "unexpected", http.StatusNotImplemented)
-		}
-	}))
-	defer srv.Close()
-
-	c := s3.New(s3.Options{
-		BaseEndpoint: aws.String(srv.URL),
-		UsePathStyle: true,
-		Region:       "us-east-1",
-		Credentials:  credentials.NewStaticCredentialsProvider("test", "test", ""),
-	})
-
-	s := &s3Storage{s3Client: c, bucket: bucket, bucketPrefix: prefix}
-	err := s.setObjectIfNoneMatch(context.Background(), objName, data, "application/octet-stream", "")
-	mu.Lock()
-	got := gotReadKey
-	mu.Unlock()
-	if err != nil {
-		t.Fatalf("setObjectIfNoneMatch: want idempotent success (nil), got %v (recovery read was for %q)", err, got)
+func TestNewWithCustomSDKConfig(t *testing.T) {
+	sdkConfig := aaws.Config{
+		Region:      "us-east-1",
+		Credentials: credentials.NewStaticCredentialsProvider("access", "secret", ""),
 	}
-	if got != wantKey {
-		t.Fatalf("recovery getObject read %q, want %q (double-prefix bug)", got, wantKey)
+	driver, err := New(t.Context(), Config{
+		SDKConfig: &sdkConfig,
+		S3Options: func(o *s3.Options) {
+			o.BaseEndpoint = aaws.String("http://127.0.0.1:9000")
+			o.UsePathStyle = true
+		},
+		Bucket: "test-bucket",
+		DSN:    "user:pass@tcp(127.0.0.1:3306)/tessera",
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if _, ok := driver.(*Storage); !ok {
+		t.Fatalf("New returned %T, want *Storage", driver)
 	}
 }
 
-// TestDeleteObjectsWithPrefix exercises s3Storage.deleteObjectsWithPrefix
-// against a fake S3 server which, like S3, rejects a DeleteObjects request
-// that lists no objects with 400 MalformedXML. Most full tiles and entry
-// bundles never had a partial, so garbage collection often asks for a prefix
-// that matches nothing; that must succeed without sending a DeleteObjects
-// request, or garbage collection fails on every run (#1179).
-func TestDeleteObjectsWithPrefix(t *testing.T) {
-	const (
-		bucket = "test-bucket"
-		prefix = "tile/0/000.p/"
-	)
-	for _, test := range []struct {
-		name string
-		keys []string
-	}{
-		{name: "no objects"},
-		{name: "partials", keys: []string{"tile/0/000.p/1", "tile/0/000.p/2"}},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			var mu sync.Mutex
-			var deleted []string
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				w.Header().Set("Content-Type", "application/xml")
-				switch {
-				case r.Method == http.MethodGet && r.URL.Query().Get("list-type") == "2":
-					if got := r.URL.Query().Get("prefix"); got != prefix {
-						t.Errorf("ListObjectsV2 prefix %q, want %q", got, prefix)
-					}
-					_, _ = fmt.Fprintf(w, `<?xml version="1.0" encoding="UTF-8"?><ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Name>%s</Name><Prefix>%s</Prefix><KeyCount>%d</KeyCount><MaxKeys>1000</MaxKeys><IsTruncated>false</IsTruncated>`, bucket, prefix, len(test.keys))
-					for _, k := range test.keys {
-						_, _ = fmt.Fprintf(w, "<Contents><Key>%s</Key></Contents>", k)
-					}
-					_, _ = fmt.Fprint(w, "</ListBucketResult>")
-				case r.Method == http.MethodPost && r.URL.Query().Has("delete"):
-					var req struct {
-						Objects []struct {
-							Key string
-						} `xml:"Object"`
-					}
-					if err := xml.NewDecoder(r.Body).Decode(&req); err != nil {
-						t.Errorf("decoding DeleteObjects request: %v", err)
-					}
-					if len(req.Objects) == 0 {
-						w.WriteHeader(http.StatusBadRequest)
-						_, _ = fmt.Fprint(w, `<?xml version="1.0" encoding="UTF-8"?><Error><Code>MalformedXML</Code><Message>The XML you provided was not well-formed or did not validate against our published schema</Message></Error>`)
-						return
-					}
-					mu.Lock()
-					for _, o := range req.Objects {
-						deleted = append(deleted, o.Key)
-					}
-					mu.Unlock()
-					_, _ = fmt.Fprint(w, `<?xml version="1.0" encoding="UTF-8"?><DeleteResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"></DeleteResult>`)
-				default:
-					t.Errorf("unexpected request: %s %s", r.Method, r.URL)
-					http.Error(w, "unexpected", http.StatusNotImplemented)
-				}
-			}))
-			defer srv.Close()
+func TestNewRequiresBucket(t *testing.T) {
+	sdkConfig := aaws.Config{
+		Region:      "us-east-1",
+		Credentials: credentials.NewStaticCredentialsProvider("access", "secret", ""),
+	}
+	if _, err := New(t.Context(), Config{SDKConfig: &sdkConfig}); err == nil {
+		t.Fatal("New with empty Bucket succeeded, want error")
+	}
+}
 
-			c := s3.New(s3.Options{
-				BaseEndpoint: aws.String(srv.URL),
-				UsePathStyle: true,
-				Region:       "us-east-1",
-				Credentials:  credentials.NewStaticCredentialsProvider("test", "test", ""),
-			})
-			s := &s3Storage{s3Client: c, bucket: bucket}
-			if err := s.deleteObjectsWithPrefix(context.Background(), prefix); err != nil {
-				t.Fatalf("deleteObjectsWithPrefix(%q): %v", prefix, err)
+func TestNewDefaultSDKConfigPreservesS3Options(t *testing.T) {
+	t.Setenv("AWS_REGION", "us-east-1")
+	t.Setenv("AWS_ACCESS_KEY_ID", "access")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "secret")
+	t.Setenv("AWS_EC2_METADATA_DISABLED", "true")
+
+	called := false
+	if _, err := New(t.Context(), Config{
+		Bucket: "test-bucket",
+		S3Options: func(o *s3.Options) {
+			called = true
+			o.UsePathStyle = true
+		},
+	}); err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if !called {
+		t.Fatal("S3Options was not invoked when SDKConfig was nil")
+	}
+}
+
+func TestOpenBucketForwardsChecksumSettingFromSDKConfig(t *testing.T) {
+	var mu sync.Mutex
+	var gotChecksumHeaders []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		for k := range r.Header {
+			if strings.HasPrefix(strings.ToLower(k), "x-amz-checksum-") {
+				gotChecksumHeaders = append(gotChecksumHeaders, k)
 			}
-			mu.Lock()
-			defer mu.Unlock()
-			if diff := cmp.Diff(test.keys, deleted); diff != "" {
-				t.Errorf("deleted objects mismatch (-want +got):\n%s", diff)
+		}
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	sdkConfig := aaws.Config{
+		Region:                     "us-east-1",
+		Credentials:                credentials.NewStaticCredentialsProvider("access", "secret", ""),
+		RequestChecksumCalculation: aaws.RequestChecksumCalculationWhenRequired,
+	}
+	bkt, err := openBucket(t.Context(), Config{
+		SDKConfig: &sdkConfig,
+		S3Options: func(o *s3.Options) {
+			o.BaseEndpoint = aaws.String(srv.URL)
+			o.UsePathStyle = true
+		},
+		Bucket: "test-bucket",
+	})
+	if err != nil {
+		t.Fatalf("openBucket: %v", err)
+	}
+	defer func() { _ = bkt.Close() }()
+
+	if err := bkt.WriteAll(t.Context(), "tile/0/000", []byte("data"), &blob.WriterOptions{ContentType: "application/octet-stream"}); err != nil {
+		t.Fatalf("WriteAll: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(gotChecksumHeaders) != 0 {
+		t.Fatalf("unexpected checksum headers %v when RequestChecksumCalculationWhenRequired was set", gotChecksumHeaders)
+	}
+}
+
+func TestOpenBucketForwardsChecksumSettingFromS3Options(t *testing.T) {
+	var mu sync.Mutex
+	var gotChecksumHeaders []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		for k := range r.Header {
+			if strings.HasPrefix(strings.ToLower(k), "x-amz-checksum-") {
+				gotChecksumHeaders = append(gotChecksumHeaders, k)
 			}
-		})
+		}
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	sdkConfig := aaws.Config{
+		Region:      "us-east-1",
+		Credentials: credentials.NewStaticCredentialsProvider("access", "secret", ""),
+	}
+	bkt, err := openBucket(t.Context(), Config{
+		SDKConfig: &sdkConfig,
+		S3Options: func(o *s3.Options) {
+			o.BaseEndpoint = aaws.String(srv.URL)
+			o.UsePathStyle = true
+			o.RequestChecksumCalculation = aaws.RequestChecksumCalculationWhenRequired
+		},
+		Bucket: "test-bucket",
+	})
+	if err != nil {
+		t.Fatalf("openBucket: %v", err)
+	}
+	defer func() { _ = bkt.Close() }()
+
+	if err := bkt.WriteAll(t.Context(), "tile/0/000", []byte("data"), &blob.WriterOptions{ContentType: "application/octet-stream"}); err != nil {
+		t.Fatalf("WriteAll: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(gotChecksumHeaders) != 0 {
+		t.Fatalf("unexpected checksum headers %v when RequestChecksumCalculationWhenRequired was set in S3Options", gotChecksumHeaders)
 	}
 }
