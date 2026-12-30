@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package aws
+package objstore
 
 import (
 	"bytes"
@@ -193,7 +193,7 @@ func (s *blobStore) setObjectIfNoneMatch(ctx context.Context, objName string, da
 // deleteObjectsWithPrefix deletes all objects under objPrefix, ignoring
 // objects that are already gone by the time Delete runs.
 func (s *blobStore) deleteObjectsWithPrefix(ctx context.Context, objPrefix string) error {
-	return otel.TraceErr(ctx, "tessera.storage.aws.deleteObject", tracer, func(ctx context.Context, span trace.Span) error {
+	return otel.TraceErr(ctx, "tessera.storage.objstore.deleteObject", tracer, func(ctx context.Context, span trace.Span) error {
 		prefix := s.objectName(objPrefix)
 		if strings.HasSuffix(objPrefix, "/") && !strings.HasSuffix(prefix, "/") {
 			prefix += "/"
