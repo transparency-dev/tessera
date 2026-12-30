@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package aws
+package objstore
 
 import (
 	"bytes"
@@ -57,6 +57,12 @@ func listBucketKeys(t *testing.T, b *blob.Bucket) []string {
 	}
 	sort.Strings(keys)
 	return keys
+}
+
+func TestNewRequiresBucket(t *testing.T) {
+	if _, err := New(t.Context(), Config{}); err == nil {
+		t.Fatal("New with nil Bucket succeeded, want error")
+	}
 }
 
 func TestBlobGetAndSetRoundtrip(t *testing.T) {

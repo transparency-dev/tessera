@@ -16,3 +16,15 @@ linters:
     sloglint:
       attr-only: true
       context: all
+  exclusions:
+    rules:
+      # cmd/conformance/aws stays on the deprecated storage/aws wrapper to keep
+      # exercising backwards compatibility end-to-end.
+      - path: cmd/conformance/aws/
+        linters:
+          - staticcheck
+        text: "SA1019"
+      - path: cmd/experimental/migrate/aws/
+        linters:
+          - staticcheck
+        text: "SA1019"
