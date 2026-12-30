@@ -10,6 +10,10 @@ env:
 
 jobs:
   aws-integration:
+    strategy:
+      fail-fast: false
+      matrix:
+        driver: [aws, objstore]
     runs-on: ubuntu-latest
 
     steps:
@@ -24,7 +28,7 @@ jobs:
           go-version-file: go.mod
 
       - name: Start Docker services (MySQL, SeaweedFS, conformance)
-        run: docker compose -f ./cmd/conformance/aws/docker/compose.yaml up --build --detach --wait
+        run: docker compose -p "tessera-${{ matrix.driver }}" -f "./cmd/conformance/${{ matrix.driver }}/docker/compose.yaml" up --build --detach --wait
 
       - name: Run log integration test
         run: >-
@@ -60,8 +64,8 @@ jobs:
 
       - name: Dump container logs on failure
         if: ${{ failure() }}
-        run: docker compose -f ./cmd/conformance/aws/docker/compose.yaml logs
+        run: docker compose -p "tessera-${{ matrix.driver }}" -f "./cmd/conformance/${{ matrix.driver }}/docker/compose.yaml" logs
 
       - name: Stop Docker services
         if: ${{ always() }}
-        run: docker compose -f ./cmd/conformance/aws/docker/compose.yaml down -v
+        run: docker compose -p "tessera-${{ matrix.driver }}" -f "./cmd/conformance/${{ matrix.driver }}/docker/compose.yaml" down -v

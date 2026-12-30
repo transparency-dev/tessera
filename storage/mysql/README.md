@@ -11,8 +11,8 @@ This implementation was removed after the
     support has not actually been requested nor, as far as we're aware, the current implementation deployed.
 
 Alternative options include:
-  * The "AWS" implementation, which was designed to run with any MySQL-compatible DBMS and any S3-compatible
-    object storage system.
+  * The [`storage/objstore`](../objstore/) implementation (formerly `storage/aws`), which runs with any
+    MySQL-compatible DBMS and GCS or an S3-compatible object store.
   * The POSIX implementation, which was designed to be as easy as possible to run while still being production-ready.
 
 If these don't work, please get in touch/file an issue.
