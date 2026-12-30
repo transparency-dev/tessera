@@ -40,7 +40,6 @@ import (
 	"io"
 	"net/http"
 	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -50,9 +49,6 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
-	"github.com/aws/aws-sdk-go-v2/service/s3/types"
-	"github.com/aws/smithy-go"
-	"github.com/google/go-cmp/cmp"
 	"github.com/transparency-dev/merkle/rfc6962"
 	"github.com/transparency-dev/tessera"
 	"github.com/transparency-dev/tessera/api"
@@ -64,6 +60,8 @@ import (
 	storage "github.com/transparency-dev/tessera/storage/internal"
 	"go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/trace"
+	"gocloud.dev/blob"
+	"gocloud.dev/blob/s3blob"
 	"golang.org/x/sync/errgroup"
 
 	"github.com/go-sql-driver/mysql"
@@ -107,7 +105,8 @@ const (
 
 // Storage is an AWS based storage implementation for Tessera.
 type Storage struct {
-	cfg Config
+	cfg    Config
+	bucket *blob.Bucket
 }
 
 // objStore describes a type which can store and retrieve objects.
@@ -189,26 +188,53 @@ type Config struct {
 // Storage instances created via this c'tor will participate in integrating newly sequenced entries into the log
 // and periodically publishing a new checkpoint which commits to the state of the tree.
 func New(ctx context.Context, cfg Config) (tessera.Driver, error) {
-	if cfg.SDKConfig == nil {
-		// We're running on AWS so use the SDK's default config which will will handle credentials etc.
-		sdkConfig, err := config.LoadDefaultConfig(ctx)
-		if err != nil {
-			return nil, fmt.Errorf("failed to load default AWS configuration: %v", err)
-		}
-		cfg.SDKConfig = &sdkConfig
-		// We need a non-nil options func to pass in to s3.NewFromConfig below or it'll panic, so
-		// we'll use a "do nothing" placeholder.
-		cfg.S3Options = func(_ *s3.Options) {}
-	} else {
-		printDragonsWarning()
+	bkt, err := openBucket(ctx, cfg)
+	if err != nil {
+		return nil, err
 	}
 	if cfg.HTTPClient == nil {
 		cfg.HTTPClient = http.DefaultClient
 	}
 
 	return &Storage{
-		cfg: cfg,
+		cfg:    cfg,
+		bucket: bkt,
 	}, nil
+}
+
+func openBucket(ctx context.Context, cfg Config) (*blob.Bucket, error) {
+	if cfg.Bucket == "" {
+		return nil, fmt.Errorf("bucket name must be provided")
+	}
+	if cfg.SDKConfig == nil {
+		// We're running on AWS so use the SDK's default config which will handle credentials etc.
+		sdkConfig, err := config.LoadDefaultConfig(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("failed to load default AWS configuration: %v", err)
+		}
+		cfg.SDKConfig = &sdkConfig
+	} else {
+		printDragonsWarning()
+	}
+	optFns := make([]func(*s3.Options), 0, 1)
+	if cfg.S3Options != nil {
+		optFns = append(optFns, cfg.S3Options)
+	}
+	client := s3.NewFromConfig(*cfg.SDKConfig, optFns...)
+
+	// s3blob.OpenBucket's Close is a no-op because it does not own the S3 client,
+	// so not closing bkt on a returned Driver leaks no background resources.
+	bkt, err := s3blob.OpenBucket(ctx, client, cfg.Bucket, &s3blob.Options{
+		RequestChecksumCalculation: client.Options().RequestChecksumCalculation,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("failed to open S3 bucket %q: %w", cfg.Bucket, err)
+	}
+	return bkt, nil
+}
+
+func (s *Storage) newObjStore() objStore {
+	return newBlobStore(s.bucket, s.cfg.BucketPrefix)
 }
 
 // Appender creates a new tessera.Appender lifecycle object.
@@ -218,13 +244,7 @@ func (s *Storage) Appender(ctx context.Context, opts *tessera.AppendOptions) (*t
 		return nil, nil, fmt.Errorf("failed to create MySQL sequencer: %v", err)
 	}
 
-	s3Store := &s3Storage{
-		s3Client:     s3.NewFromConfig(*s.cfg.SDKConfig, s.cfg.S3Options),
-		bucket:       s.cfg.Bucket,
-		bucketPrefix: s.cfg.BucketPrefix,
-	}
-
-	a, lr, err := s.newAppender(ctx, s3Store, seq, opts)
+	a, lr, err := s.newAppender(ctx, s.newObjStore(), seq, opts)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -592,11 +612,7 @@ func (a *Appender) updateEntryBundles(ctx context.Context, fromSeq uint64, entri
 // MigrationWriter creates a new AWS storage for the MigrationWriter lifecycle mode.
 func (s *Storage) MigrationWriter(ctx context.Context, opts *tessera.MigrationOptions) (migrate.MigrationWriter, tessera.LogReader, error) {
 	logStore := &logResourceStore{
-		objStore: &s3Storage{
-			s3Client:     s3.NewFromConfig(*s.cfg.SDKConfig, s.cfg.S3Options),
-			bucket:       s.cfg.Bucket,
-			bucketPrefix: s.cfg.BucketPrefix,
-		},
+		objStore:    s.newObjStore(),
 		entriesPath: opts.EntriesPath(),
 	}
 	seq, err := newMySQLSequencer(ctx, s.cfg.DSN, DefaultPushbackMaxOutstanding, s.cfg.MaxOpenConns, s.cfg.MaxIdleConns)
@@ -802,9 +818,7 @@ func (lr *logResourceStore) NextIndex(ctx context.Context) (uint64, error) {
 func (s *logResourceStore) get(ctx context.Context, path string) ([]byte, error) {
 	d, err := s.objStore.getObject(ctx, path)
 	if err != nil {
-		// Do not use errors.Is. Keep errors.As to compare by type and not by value.
-		var nske *types.NoSuchKey
-		if errors.As(err, &nske) {
+		if errors.Is(err, os.ErrNotExist) {
 			// Return the generic NotExist error so that higher levels, such as the
 			// partial to full resource fallback, can differentiate between this and
 			// other errors.
@@ -849,9 +863,7 @@ func (lrs *logResourceStore) getTiles(ctx context.Context, tileIDs []storage.Til
 			objName := layout.TilePath(id.Level, id.Index, layout.PartialTileSize(id.Level, id.Index, logSize))
 			data, err := lrs.objStore.getObject(ctx, objName)
 			if err != nil {
-				// Do not use errors.Is. Keep errors.As to compare by type and not by value.
-				var nske *types.NoSuchKey
-				if errors.As(err, &nske) {
+				if errors.Is(err, os.ErrNotExist) {
 					// Depending on context, this may be ok.
 					// We'll signal to higher levels that it wasn't found by retuning a nil for this tile.
 					return nil
@@ -880,9 +892,7 @@ func (lrs *logResourceStore) getEntryBundle(ctx context.Context, bundleIndex uin
 	objName := lrs.entriesPath(bundleIndex, p)
 	data, err := lrs.objStore.getObject(ctx, objName)
 	if err != nil {
-		// Do not use errors.Is. Keep errors.As to compare by type and not by value.
-		var nske *types.NoSuchKey
-		if errors.As(err, &nske) {
+		if errors.Is(err, os.ErrNotExist) {
 			// Return the generic NotExist error so that higher levels can differentiate
 			// between this and other errors.
 			return nil, fmt.Errorf("%v: %w", objName, os.ErrNotExist)
@@ -1570,142 +1580,6 @@ func placeholder(n int) string {
 		places[i] = "?"
 	}
 	return strings.Join(places, ",")
-}
-
-// s3Storage knows how to store and retrieve objects from S3.
-type s3Storage struct {
-	bucket       string
-	bucketPrefix string
-	s3Client     *s3.Client
-}
-
-// getObject returns the data of the specified object, or an error.
-func (s *s3Storage) getObject(ctx context.Context, obj string) ([]byte, error) {
-	if s.bucketPrefix != "" {
-		obj = filepath.Join(s.bucketPrefix, obj)
-	}
-
-	r, err := s.s3Client.GetObject(ctx, &s3.GetObjectInput{
-		Bucket: aws.String(s.bucket),
-		Key:    aws.String(obj),
-	})
-	if err != nil {
-		return nil, fmt.Errorf("getObject: failed to create reader for object %q in bucket %q: %w", obj, s.bucket, err)
-	}
-
-	d, err := io.ReadAll(r.Body)
-	if err != nil {
-		return nil, fmt.Errorf("getObject: failed to read %q: %v", obj, err)
-	}
-	return d, r.Body.Close()
-}
-
-// setObject stores the provided data in the specified object.
-func (s *s3Storage) setObject(ctx context.Context, objName string, data []byte, contType string, cacheControl string) error {
-	if s.bucketPrefix != "" {
-		objName = filepath.Join(s.bucketPrefix, objName)
-	}
-
-	put := &s3.PutObjectInput{
-		Bucket:       aws.String(s.bucket),
-		Key:          aws.String(objName),
-		Body:         bytes.NewReader(data),
-		ContentType:  aws.String(contType),
-		CacheControl: aws.String(cacheControl),
-	}
-
-	if _, err := s.s3Client.PutObject(ctx, put); err != nil {
-		return fmt.Errorf("failed to write object %q to bucket %q: %w", objName, s.bucket, err)
-	}
-	return nil
-}
-
-// setObjectIfNoneMatch stores data in the specified object gated by a IfNoneMatch condition.
-//
-// ifNoneMatch can be used to specify the IfNoneMatch preconditions for the write, i.e write
-// iff no object exists under this key already. If an object already exists under the same key,
-// an error will be returned *unless*  the currently stored data is bit-for-bit identical to the
-// data to-be-written. This is intended to provide idempotentency for writes.
-func (s *s3Storage) setObjectIfNoneMatch(ctx context.Context, objName string, data []byte, contType string, cacheControl string) error {
-	// objName deliberately stays unprefixed so the precondition-failed
-	// recovery getObject call below, which applies bucketPrefix itself,
-	// can use it directly.
-	prefixedName := objName
-	if s.bucketPrefix != "" {
-		prefixedName = filepath.Join(s.bucketPrefix, objName)
-	}
-
-	put := &s3.PutObjectInput{
-		Bucket:       aws.String(s.bucket),
-		Key:          aws.String(prefixedName),
-		Body:         bytes.NewReader(data),
-		ContentType:  aws.String(contType),
-		CacheControl: aws.String(cacheControl),
-		// "*" is the expected character for this condition
-		IfNoneMatch: aws.String("*"),
-	}
-
-	if _, err := s.s3Client.PutObject(ctx, put); err != nil {
-
-		// If we run into a precondition failure error, check that the object
-		// which exists contains the same content that we want to write.
-		// If so, we can consider this write to be idempotently successful.
-		var apiErr smithy.APIError
-		if errors.As(err, &apiErr) && apiErr.ErrorCode() == "PreconditionFailed" {
-			existing, err := s.getObject(ctx, objName)
-			if err != nil {
-				return fmt.Errorf("failed to fetch existing content for %q: %v", prefixedName, err)
-			}
-			if !bytes.Equal(existing, data) {
-				slog.ErrorContext(ctx, "Resource non-idempotent writen", slog.String("objname", prefixedName), slog.String("diff", cmp.Diff(existing, data)))
-				return fmt.Errorf("precondition failed: resource content for %q differs from data to-be-written", prefixedName)
-			}
-
-			slog.DebugContext(ctx, "setObjectIfNoneMatch: identical resource already exists. Continuing", slog.String("objname", prefixedName))
-			return nil
-		}
-
-		return fmt.Errorf("failed to write object %q to bucket %q: %w", prefixedName, s.bucket, err)
-	}
-	return nil
-}
-
-// deleteObjectsWithPrefix removes any objects with the provided prefix from S3.
-func (s *s3Storage) deleteObjectsWithPrefix(ctx context.Context, objPrefix string) error {
-	return otel.TraceErr(ctx, "tessera.storage.aws.deleteObject", tracer, func(ctx context.Context, span trace.Span) error {
-		if s.bucketPrefix != "" {
-			objPrefix = filepath.Join(s.bucketPrefix, objPrefix)
-		}
-		span.SetAttributes(objectPathKey.String(objPrefix))
-
-		l, err := s.s3Client.ListObjectsV2(ctx, &s3.ListObjectsV2Input{
-			Bucket: aws.String(s.bucket),
-			Prefix: aws.String(objPrefix),
-		})
-		if err != nil {
-			return fmt.Errorf("failed to list objects with prefix %q: %v", objPrefix, err)
-		}
-		// Most full tiles and entry bundles never had a partial version, so there
-		// is often nothing to delete, and S3 rejects a DeleteObjects request which
-		// lists no objects with MalformedXML.
-		if len(l.Contents) == 0 {
-			return nil
-		}
-		di := &s3.DeleteObjectsInput{
-			Bucket: aws.String(s.bucket),
-			Delete: &types.Delete{
-				Objects: make([]types.ObjectIdentifier, 0, len(l.Contents)),
-			},
-		}
-		for _, k := range l.Contents {
-			slog.DebugContext(ctx, "Deleting object", slog.String("key", *k.Key))
-			di.Delete.Objects = append(di.Delete.Objects, types.ObjectIdentifier{Key: k.Key})
-		}
-		if _, err := s.s3Client.DeleteObjects(ctx, di); err != nil {
-			return fmt.Errorf("failed to delete objects: %v", err)
-		}
-		return nil
-	})
 }
 
 func printDragonsWarning() {
