@@ -12,39 +12,42 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// aws-migrate is a command-line tool for migrating data from a tlog-tiles
-// compliant log, into a Tessera log instance hosted on AWS.
+// objstore-migrate migrates data from a tlog-tiles compliant log into a
+// Tessera log backed by storage/objstore.
 package main
 
 import (
 	"context"
 	"flag"
-	"fmt"
+	"log/slog"
 	"net/url"
 	"os"
 	"strings"
 
-	"log/slog"
-
-	aaws "github.com/aws/aws-sdk-go-v2/aws"
-	"github.com/aws/aws-sdk-go-v2/credentials"
-	"github.com/aws/aws-sdk-go-v2/service/s3"
-	"github.com/go-sql-driver/mysql"
 	"github.com/transparency-dev/formats/log"
 	f_note "github.com/transparency-dev/formats/note"
 	"github.com/transparency-dev/tessera"
 	"github.com/transparency-dev/tessera/client"
-	"github.com/transparency-dev/tessera/storage/aws"
+	cmdobj "github.com/transparency-dev/tessera/cmd/internal/objstore"
+	"github.com/transparency-dev/tessera/storage/objstore"
 	"golang.org/x/mod/sumdb/note"
+
+	// fileblob is omitted because its IfNotExist lock is in-process only and
+	// does not protect multi-instance logs.
+	_ "gocloud.dev/blob/gcsblob"
+	_ "gocloud.dev/blob/s3blob"
 )
 
 var (
-	bucket            = flag.String("bucket", "", "Bucket to use for storing log")
-	dbName            = flag.String("db_name", "", "AuroraDB name")
-	dbHost            = flag.String("db_host", "", "AuroraDB host")
-	dbPort            = flag.Int("db_port", 3306, "AuroraDB port")
-	dbUser            = flag.String("db_user", "", "AuroraDB user")
-	dbPassword        = flag.String("db_password", "", "AuroraDB user")
+	bucket            = flag.String("bucket", "", "S3 bucket to use for storing log")
+	bucketPrefix      = flag.String("bucket_prefix", "", "Optional prefix to prepend to all log resource paths in the bucket")
+	blobURL           = flag.String("blob_url", "", "gocloud.dev/blob bucket URL (gs:// or s3://). Mutually exclusive with --bucket and --s3_* flags. file:// is not supported.")
+	mysqlURI          = flag.String("mysql_uri", "", "Full MySQL DSN used for write coordination. Mutually exclusive with --db_name/--db_host/--db_user/--db_password.")
+	dbName            = flag.String("db_name", "", "MySQL database name")
+	dbHost            = flag.String("db_host", "", "MySQL host")
+	dbPort            = flag.Int("db_port", 3306, "MySQL port")
+	dbUser            = flag.String("db_user", "", "MySQL user")
+	dbPassword        = flag.String("db_password", "", "MySQL password")
 	dbMaxConns        = flag.Int("db_max_conns", 0, "Maximum connections to the database, defaults to 0, i.e unlimited")
 	dbMaxIdle         = flag.Int("db_max_idle_conns", 2, "Maximum idle database connections in the connection pool, defaults to 2")
 	s3Endpoint        = flag.String("s3_endpoint", "", "Endpoint for custom non-AWS S3 service")
@@ -96,101 +99,72 @@ func main() {
 		slog.ErrorContext(ctx, "Failed to parse and verify source checkpoint", slog.Any("error", err))
 		os.Exit(1)
 	}
-	// Require the checkpoint to be signed by all provided keys.
 	if got, want := len(n.Sigs), len(vs); got != want {
 		slog.ErrorContext(ctx, "Checkpoint has unexpected number of verified signatures", slog.Int("got", got), slog.Int("want", want))
 		os.Exit(1)
 	}
 
-	// Create our Tessera storage backend:
-	awsCfg := storageConfigFromFlags()
-	driver, err := aws.New(ctx, awsCfg)
+	cfg := storageConfigFromFlags(ctx)
+	closeBucket := func() {
+		if err := cfg.Bucket.Close(); err != nil {
+			slog.WarnContext(ctx, "Failed to close blob bucket", slog.Any("error", err))
+		}
+	}
+	driver, err := objstore.New(ctx, cfg)
 	if err != nil {
-		slog.ErrorContext(ctx, "Failed to create new AWS storage", slog.Any("error", err))
+		closeBucket()
+		slog.ErrorContext(ctx, "Failed to create new storage", slog.Any("error", err))
 		os.Exit(1)
 	}
-	opts := tessera.NewMigrationOptions()
-
-	m, err := tessera.NewMigrationTarget(ctx, driver, opts)
+	m, err := tessera.NewMigrationTarget(ctx, driver, tessera.NewMigrationOptions())
 	if err != nil {
+		closeBucket()
 		slog.ErrorContext(ctx, "Failed to create MigrationTarget", slog.Any("error", err))
 		os.Exit(1)
 	}
 
 	slog.InfoContext(ctx, "Starting Migrate() with workers=, sourceSize=, migrating from", slog.Any("numworkers", *numWorkers), slog.Uint64("sourcesize", cp.Size), slog.String("sourceurl", *sourceURL))
 	if err := m.Migrate(ctx, *numWorkers, cp.Size, cp.Hash, src.ReadEntryBundle); err != nil {
+		closeBucket()
 		slog.ErrorContext(ctx, "Migrate failed", slog.Any("error", err))
 		os.Exit(1)
 	}
+	closeBucket()
 }
 
-// storageConfigFromFlags returns an aws.Config struct populated with values
-// provided via flags.
-func storageConfigFromFlags() aws.Config {
-	if *bucket == "" {
-		slog.ErrorContext(context.Background(), "--bucket must be set")
+func storageConfigFromFlags(ctx context.Context) objstore.Config {
+	dsn, err := cmdobj.MySQLDSN(cmdobj.MySQLOptions{
+		URI:      *mysqlURI,
+		Name:     *dbName,
+		Host:     *dbHost,
+		Port:     *dbPort,
+		User:     *dbUser,
+		Password: *dbPassword,
+	})
+	if err != nil {
+		slog.ErrorContext(ctx, "Invalid MySQL configuration", slog.Any("error", err))
 		os.Exit(1)
 	}
-	if *dbName == "" {
-		slog.ErrorContext(context.Background(), "--db_name must be set")
+	bkt, err := cmdobj.OpenBucket(ctx, cmdobj.BucketOptions{
+		BlobURL:           *blobURL,
+		Bucket:            *bucket,
+		S3Endpoint:        *s3Endpoint,
+		S3AccessKeyID:     *s3AccessKeyID,
+		S3SecretAccessKey: *s3SecretAccessKey,
+	})
+	if err != nil {
+		slog.ErrorContext(ctx, "Failed to open blob bucket", slog.Any("error", err))
 		os.Exit(1)
 	}
-	if *dbHost == "" {
-		slog.ErrorContext(context.Background(), "--db_host must be set")
-		os.Exit(1)
-	}
-	if *dbPort == 0 {
-		slog.ErrorContext(context.Background(), "--db_port must be set")
-		os.Exit(1)
-	}
-	if *dbUser == "" {
-		slog.ErrorContext(context.Background(), "--db_user must be set")
-		os.Exit(1)
-	}
-	// Empty passord isn't an option with AuroraDB MySQL.
-	if *dbPassword == "" {
-		slog.ErrorContext(context.Background(), "--db_password must be set")
-		os.Exit(1)
-	}
-
-	c := mysql.Config{
-		User:                    *dbUser,
-		Passwd:                  *dbPassword,
-		Net:                     "tcp",
-		Addr:                    fmt.Sprintf("%s:%d", *dbHost, *dbPort),
-		DBName:                  *dbName,
-		AllowCleartextPasswords: true,
-		AllowNativePasswords:    true,
-	}
-
-	// Configure to use MinIO Server
-	var awsConfig *aaws.Config
-	var s3Opts func(o *s3.Options)
-	if *s3Endpoint != "" {
-		const defaultRegion = "us-east-1"
-		s3Opts = func(o *s3.Options) {
-			o.BaseEndpoint = aaws.String(*s3Endpoint)
-			o.Credentials = credentials.NewStaticCredentialsProvider(*s3AccessKeyID, *s3SecretAccessKey, "")
-			o.Region = defaultRegion
-			o.UsePathStyle = true
-		}
-
-		awsConfig = &aaws.Config{
-			Region: defaultRegion,
-		}
-	}
-
-	return aws.Config{
-		Bucket:       *bucket,
-		SDKConfig:    awsConfig,
-		S3Options:    s3Opts,
-		DSN:          c.FormatDSN(),
+	return objstore.Config{
+		Bucket:       bkt,
+		BucketPrefix: *bucketPrefix,
+		DSN:          dsn,
 		MaxOpenConns: *dbMaxConns,
 		MaxIdleConns: *dbMaxIdle,
 	}
 }
 
-// verifiersFromFlags creates a slice of note.Verifier based on the provided flags.
 func verifiersFromFlags(ctx context.Context) []note.Verifier {
 	if len(*sourcePubKeys) == 0 {
 		slog.ErrorContext(ctx, "Must provide at least one --source_public_key flag")
@@ -213,8 +187,6 @@ func verifiersFromFlags(ctx context.Context) []note.Verifier {
 	return vs
 }
 
-// multiStringFlag allows a flag to be specified multiple times on the command
-// line, and stores all of these values.
 type multiStringFlag []string
 
 func (ms *multiStringFlag) String() string {
