@@ -61,6 +61,29 @@ made obsolete by the continued growth of the log.
    1. Update `IntCoord` with `seq+=num_entries_integrated` and the latest `rootHash`
 1. Checkpoints representing the latest state of the tree are published at the configured interval.
 
+## Entry bundle compression
+
+By default, entry bundles are stored uncompressed (`Tessera.compatibilityVersion = 1`).
+Setting `Config.CompressEntryBundles = true` stores newly written **full** entry bundles
+with `Content-Encoding: gzip`. GCS serves compressed bytes to HTTP clients sending
+`Accept-Encoding: gzip` and transparently decompresses them for clients that do not
+([decompressive transcoding](https://cloud.google.com/storage/docs/transcoding)).
+
+Partial entry bundles stay uncompressed as defense in depth: `updateEntryBundles` reads and
+extends partial bundles verbatim, so an already-running binary whose gRPC GCS client does
+not decompress gzip objects would otherwise corrupt the log.
+
+Enabling `CompressEntryBundles` requires `Tessera.compatibilityVersion >= 2` so older
+binaries (whose gRPC GCS client does not decompress gzipped objects) refuse to start
+against the log:
+
+- **New logs**: initialised automatically with `compatibilityVersion = 2`.
+- **Existing logs**: remain at `compatibilityVersion = 1` and refuse to start with
+  `CompressEntryBundles = true`. To opt an existing log in, upgrade and restart every
+  binary accessing the log first (with `CompressEntryBundles = false`), run
+  `UPDATE <prefix>Tessera SET compatibilityVersion = 2 WHERE id = 0` in Spanner, and then
+  enable `CompressEntryBundles = true`.
+
 ## Antispam
 
 An experimental implementation has been tested which uses Spanner to store the `<identity_hash>` --> `sequence`

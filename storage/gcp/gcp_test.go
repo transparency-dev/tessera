@@ -16,14 +16,19 @@ package gcp
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"iter"
 	"log"
 	"log/slog"
+	"mime"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -48,6 +53,7 @@ import (
 	"github.com/transparency-dev/tessera/fsck"
 	storage "github.com/transparency-dev/tessera/storage/internal"
 	"golang.org/x/mod/sumdb/note"
+	"google.golang.org/api/option"
 )
 
 func init() {
@@ -90,7 +96,7 @@ func newEmptySpannerDB(t *testing.T) (*spanner.Client, func()) {
 func newSpannerDBWithPrefix(t *testing.T, tablePrefix string) (*spanner.Client, func()) {
 	t.Helper()
 	c, close := newEmptySpannerDB(t)
-	if err := initDB(t.Context(), testSpannerDB, c, prefixTable(tablePrefix)); err != nil {
+	if err := initDB(t.Context(), testSpannerDB, c, prefixTable(tablePrefix), minSchemaCompatibilityVersion); err != nil {
 		t.Fatalf("initDB: %v", err)
 	}
 	return c, close
@@ -125,7 +131,7 @@ func TestSpannerSequencerAssignEntries(t *testing.T) {
 	db, close := newSpannerDB(t)
 	defer close()
 
-	seq, err := newSpannerCoordinator(ctx, db, prefixTable(""), 1000)
+	seq, err := newSpannerCoordinator(ctx, db, prefixTable(""), 1000, minSchemaCompatibilityVersion)
 	if err != nil {
 		t.Fatalf("newSpannerCoordinator: %v", err)
 	}
@@ -154,7 +160,7 @@ func TestSpannerTablePrefix(t *testing.T) {
 	db, close := newSpannerDBWithPrefix(t, prefix)
 	defer close()
 
-	seq, err := newSpannerCoordinator(ctx, db, prefixTable(prefix), 1000)
+	seq, err := newSpannerCoordinator(ctx, db, prefixTable(prefix), 1000, minSchemaCompatibilityVersion)
 	if err != nil {
 		t.Fatalf("newSpannerCoordinator: %v", err)
 	}
@@ -244,7 +250,7 @@ func TestSpannerSequencerPushback(t *testing.T) {
 			db, close := newSpannerDB(t)
 			defer close()
 
-			seq, err := newSpannerCoordinator(ctx, db, prefixTable(""), test.threshold)
+			seq, err := newSpannerCoordinator(ctx, db, prefixTable(""), test.threshold, minSchemaCompatibilityVersion)
 			if err != nil {
 				t.Fatalf("newSpannerCoordinator: %v", err)
 			}
@@ -274,7 +280,7 @@ func TestSpannerSequencerRoundTrip(t *testing.T) {
 	db, close := newSpannerDB(t)
 	defer close()
 
-	s, err := newSpannerCoordinator(ctx, db, prefixTable(""), 1000)
+	s, err := newSpannerCoordinator(ctx, db, prefixTable(""), 1000, minSchemaCompatibilityVersion)
 	if err != nil {
 		t.Fatalf("newSpannerCoordinator: %v", err)
 	}
@@ -326,7 +332,7 @@ func TestCheckDataCompatibility(t *testing.T) {
 	db, close := newSpannerDB(t)
 	defer close()
 
-	s, err := newSpannerCoordinator(ctx, db, prefixTable(""), 1000)
+	s, err := newSpannerCoordinator(ctx, db, prefixTable(""), 1000, minSchemaCompatibilityVersion)
 	if err != nil {
 		t.Fatalf("newSpannerCoordinator: %v", err)
 	}
@@ -337,17 +343,21 @@ func TestCheckDataCompatibility(t *testing.T) {
 		wantErr bool
 	}{
 		{
-			desc: "versions match",
+			desc: "minimum supported version",
+			dbV:  minSchemaCompatibilityVersion,
+		},
+		{
+			desc: "maximum supported version",
 			dbV:  SchemaCompatibilityVersion,
 		},
 		{
-			desc:    "data < library",
+			desc:    "above maximum supported version",
 			dbV:     SchemaCompatibilityVersion + 1,
 			wantErr: true,
 		},
 		{
-			desc:    "data > library",
-			dbV:     SchemaCompatibilityVersion - 1,
+			desc:    "below minimum supported version",
+			dbV:     minSchemaCompatibilityVersion - 1,
 			wantErr: true,
 		},
 	} {
@@ -377,6 +387,14 @@ func TestSchemaInitialised(t *testing.T) {
 			name: "initialised",
 			want: true,
 		}, {
+			name: "initialised: compatibilityVersion 2",
+			prep: func(ctx context.Context, t *testing.T, db *spanner.Client) {
+				if _, err := db.Apply(ctx, []*spanner.Mutation{spanner.Update("Tessera", []string{"id", "compatibilityVersion"}, []any{0, SchemaCompatibilityVersion})}); err != nil {
+					t.Fatalf("Apply: %v", err)
+				}
+			},
+			want: true,
+		}, {
 			name: "initialised: NULL PubCoord.size as left by the ADD COLUMN migration",
 			prep: func(ctx context.Context, t *testing.T, db *spanner.Client) {
 				if _, err := db.Apply(ctx, []*spanner.Mutation{spanner.Update("PubCoord", []string{"id", "size"}, []any{0, spanner.NullInt64{}})}); err != nil {
@@ -397,9 +415,17 @@ func TestSchemaInitialised(t *testing.T) {
 			},
 			want: false,
 		}, {
-			name: "different compatibilityVersion",
+			name: "above maximum compatibilityVersion",
 			prep: func(ctx context.Context, t *testing.T, db *spanner.Client) {
 				if _, err := db.Apply(ctx, []*spanner.Mutation{spanner.Update("Tessera", []string{"id", "compatibilityVersion"}, []any{0, SchemaCompatibilityVersion + 1})}); err != nil {
+					t.Fatalf("Apply: %v", err)
+				}
+			},
+			want: false,
+		}, {
+			name: "below minimum compatibilityVersion",
+			prep: func(ctx context.Context, t *testing.T, db *spanner.Client) {
+				if _, err := db.Apply(ctx, []*spanner.Mutation{spanner.Update("Tessera", []string{"id", "compatibilityVersion"}, []any{0, minSchemaCompatibilityVersion - 1})}); err != nil {
 					t.Fatalf("Apply: %v", err)
 				}
 			},
@@ -451,7 +477,7 @@ func TestInitDBExistingSchema(t *testing.T) {
 	if schemaInitialised(ctx, db, prefixTable("")) {
 		t.Fatal("schemaInitialised: got true on empty DB, want false")
 	}
-	if err := initDB(ctx, testSpannerDB, db, prefixTable("")); err != nil {
+	if err := initDB(ctx, testSpannerDB, db, prefixTable(""), minSchemaCompatibilityVersion); err != nil {
 		t.Fatalf("initDB on empty DB: %v", err)
 	}
 	if !schemaInitialised(ctx, db, prefixTable("")) {
@@ -464,7 +490,7 @@ func TestInitDBExistingSchema(t *testing.T) {
 		t.Skip("spannertest now honours CREATE TABLE IF NOT EXISTS, so this test can no longer tell whether initDB applied DDL")
 	}
 
-	seq, err := newSpannerCoordinator(ctx, db, prefixTable(""), 1000)
+	seq, err := newSpannerCoordinator(ctx, db, prefixTable(""), 1000, minSchemaCompatibilityVersion)
 	if err != nil {
 		t.Fatalf("newSpannerCoordinator: %v", err)
 	}
@@ -478,11 +504,11 @@ func TestInitDBExistingSchema(t *testing.T) {
 
 	// Re-running initDB must apply no DDL (see above) and leave existing state alone.
 	for i := range 2 {
-		if err := initDB(ctx, testSpannerDB, db, prefixTable("")); err != nil {
+		if err := initDB(ctx, testSpannerDB, db, prefixTable(""), minSchemaCompatibilityVersion); err != nil {
 			t.Fatalf("initDB on existing schema (attempt %d): %v", i, err)
 		}
 	}
-	seq2, err := newSpannerCoordinator(ctx, db, prefixTable(""), 1000)
+	seq2, err := newSpannerCoordinator(ctx, db, prefixTable(""), 1000, minSchemaCompatibilityVersion)
 	if err != nil {
 		t.Fatalf("newSpannerCoordinator after re-init: %v", err)
 	}
@@ -525,7 +551,7 @@ func TestAppenderClosesSpannerClient(t *testing.T) {
 			db, closeDB := newSpannerDB(t)
 			defer closeDB()
 			defer db.Close()
-			seq, err := newSpannerCoordinator(ctx, db, prefixTable(""), 1000)
+			seq, err := newSpannerCoordinator(ctx, db, prefixTable(""), 1000, minSchemaCompatibilityVersion)
 			if err != nil {
 				t.Fatalf("newSpannerCoordinator: %v", err)
 			}
@@ -774,7 +800,7 @@ func TestSpannerSequencerAssignEntriesBatchSplitting(t *testing.T) {
 		entrySize  = 10 * 1024
 	)
 
-	seq, err := newSpannerCoordinator(ctx, db, prefixTable(""), uint64(numEntries+1))
+	seq, err := newSpannerCoordinator(ctx, db, prefixTable(""), uint64(numEntries+1), minSchemaCompatibilityVersion)
 	if err != nil {
 		t.Fatalf("newSpannerCoordinator: %v", err)
 	}
@@ -900,7 +926,7 @@ func TestPublishTree(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			db, closeDB := newSpannerDB(t)
 			defer closeDB()
-			s, err := newSpannerCoordinator(ctx, db, prefixTable(""), 1000)
+			s, err := newSpannerCoordinator(ctx, db, prefixTable(""), 1000, minSchemaCompatibilityVersion)
 			if err != nil {
 				t.Fatalf("newSpannerCoordinator: %v", err)
 			}
@@ -927,7 +953,7 @@ func TestPublishTree(t *testing.T) {
 				t.Fatalf("publishTree: %v", err)
 			}
 			cpOld := []byte("bananas")
-			if err := m.setObject(ctx, layout.CheckpointPath, cpOld, nil, "", ""); err != nil {
+			if err := m.setObject(ctx, layout.CheckpointPath, cpOld, nil, "", "", false); err != nil {
 				t.Fatalf("setObject(bananas): %v", err)
 			}
 			updatesSeen := 0
@@ -969,7 +995,7 @@ func TestGarbageCollect(t *testing.T) {
 	db, closeDB := newSpannerDB(t)
 	defer closeDB()
 
-	s, err := newSpannerCoordinator(ctx, db, prefixTable(""), batchSize)
+	s, err := newSpannerCoordinator(ctx, db, prefixTable(""), batchSize, minSchemaCompatibilityVersion)
 	if err != nil {
 		t.Fatalf("newSpannerCoordinator: %v", err)
 	}
@@ -1078,7 +1104,7 @@ func TestGarbageCollectOption(t *testing.T) {
 			db, closeDB := newSpannerDB(t)
 			defer closeDB()
 
-			s, err := newSpannerCoordinator(ctx, db, prefixTable(""), batchSize)
+			s, err := newSpannerCoordinator(ctx, db, prefixTable(""), batchSize, minSchemaCompatibilityVersion)
 			if err != nil {
 				t.Fatalf("newSpannerCoordinator: %v", err)
 			}
@@ -1200,12 +1226,14 @@ func expectedPartialPrefixes(size uint64, entriesPath func(uint64, uint8) string
 
 type memObjStore struct {
 	sync.RWMutex
-	mem map[string][]byte
+	mem        map[string][]byte
+	compressed map[string]bool
 }
 
 func newMemObjStore() *memObjStore {
 	return &memObjStore{
-		mem: make(map[string][]byte),
+		mem:        make(map[string][]byte),
+		compressed: make(map[string]bool),
 	}
 }
 
@@ -1229,7 +1257,7 @@ func (m *memObjStore) objectExists(_ context.Context, obj string) (bool, error) 
 }
 
 // TODO(phboneff): add content type tests
-func (m *memObjStore) setObject(_ context.Context, obj string, data []byte, cond *gcs.Conditions, _, _ string) error {
+func (m *memObjStore) setObject(_ context.Context, obj string, data []byte, cond *gcs.Conditions, _, _ string, compress bool) error {
 	m.Lock()
 	defer m.Unlock()
 
@@ -1243,6 +1271,7 @@ func (m *memObjStore) setObject(_ context.Context, obj string, data []byte, cond
 		}
 	}
 	m.mem[obj] = data
+	m.compressed[obj] = compress
 	return nil
 }
 
@@ -1337,7 +1366,7 @@ func TestSetObjectBucketPrefixIdempotentRecovery(t *testing.T) {
 	}()
 
 	s := &gcsStorage{gcsClient: c, bucket: bucket, bucketPrefix: prefix}
-	err = s.setObject(ctx, objName, data, &gcs.Conditions{DoesNotExist: true}, "application/octet-stream", "")
+	err = s.setObject(ctx, objName, data, &gcs.Conditions{DoesNotExist: true}, "application/octet-stream", "", false)
 	mu.Lock()
 	got := gotReadObj
 	mu.Unlock()
@@ -1418,6 +1447,351 @@ func TestObjectExists(t *testing.T) {
 	}
 }
 
+func gzipBytes(t *testing.T, data []byte) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	zw := gzip.NewWriter(&buf)
+	if _, err := zw.Write(data); err != nil {
+		t.Fatalf("gzip Write: %v", err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatalf("gzip Close: %v", err)
+	}
+	return buf.Bytes()
+}
+
+// newFakeGCSStorage points a real *gcs.Client (JSON reads) at an httptest fake.
+// Like TestSetObjectBucketPrefixIdempotentRecovery, callers pin the client's
+// HTTP JSON-API wire shape.
+func newFakeGCSStorage(t *testing.T, h http.HandlerFunc, tr *http.Transport) *gcsStorage {
+	t.Helper()
+	srv := httptest.NewServer(h)
+	t.Cleanup(srv.Close)
+	t.Setenv("STORAGE_EMULATOR_HOST", strings.TrimPrefix(srv.URL, "http://"))
+	c, err := gcs.NewClient(t.Context(), gcs.WithJSONReads(), option.WithHTTPClient(&http.Client{Transport: tr}))
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := c.Close(); err != nil {
+			t.Logf("Close: %v", err)
+		}
+	})
+	return &gcsStorage{gcsClient: c, bucket: "test-bucket"}
+}
+
+func TestGetObjectGzipDecompressedByClient(t *testing.T) {
+	want := []byte("bundle-bytes")
+	stored := gzipBytes(t, want)
+	s := newFakeGCSStorage(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Encoding", "gzip")
+		_, _ = w.Write(stored)
+	}, &http.Transport{})
+
+	got, _, err := s.getObject(t.Context(), "obj")
+	if err != nil {
+		t.Fatalf("getObject: %v", err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Fatalf("getObject = %q, want %q", got, want)
+	}
+}
+
+func TestGetObjectGzipDecompressedByServer(t *testing.T) {
+	want := []byte("bundle-bytes")
+	s := newFakeGCSStorage(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("X-Goog-Stored-Content-Encoding", "gzip")
+		_, _ = w.Write(want)
+	}, &http.Transport{DisableCompression: true})
+
+	got, _, err := s.getObject(t.Context(), "obj")
+	if err != nil {
+		t.Fatalf("getObject: %v", err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Fatalf("getObject = %q, want %q", got, want)
+	}
+}
+
+func TestGetObjectGzipNotDecompressedByClient(t *testing.T) {
+	want := []byte("bundle-bytes")
+	stored := gzipBytes(t, want)
+	// DisableCompression simulates the gRPC GCS client, which leaves gzip intact.
+	s := newFakeGCSStorage(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Encoding", "gzip")
+		_, _ = w.Write(stored)
+	}, &http.Transport{DisableCompression: true})
+
+	got, _, err := s.getObject(t.Context(), "obj")
+	if err != nil {
+		t.Fatalf("getObject: %v", err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Fatalf("getObject = %q, want %q", got, want)
+	}
+}
+
+func TestGetObjectGzipInvalidNotDecompressedByClient(t *testing.T) {
+	s := newFakeGCSStorage(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Encoding", "gzip")
+		_, _ = w.Write([]byte("not-gzip"))
+	}, &http.Transport{DisableCompression: true})
+
+	if _, _, err := s.getObject(t.Context(), "obj"); err == nil {
+		t.Fatal("getObject succeeded on invalid gzip, want error")
+	}
+}
+
+func gunzipBytes(t *testing.T, data []byte) []byte {
+	t.Helper()
+	zr, err := gzip.NewReader(bytes.NewReader(data))
+	if err != nil {
+		t.Fatalf("gzip NewReader: %v", err)
+	}
+	defer func() { _ = zr.Close() }()
+	out, err := io.ReadAll(zr)
+	if err != nil {
+		t.Fatalf("gzip ReadAll: %v", err)
+	}
+	return out
+}
+
+func newFakeGCSBucket(t *testing.T, initialEnc string, initialBody []byte) (*gcsStorage, func() (string, []byte)) {
+	t.Helper()
+	var mu sync.Mutex
+	var obj struct {
+		ContentEncoding string
+		content         []byte
+	}
+	obj.ContentEncoding = initialEnc
+	obj.content = initialBody
+
+	s := newFakeGCSStorage(t, func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch {
+		case r.Method == http.MethodGet:
+			if obj.ContentEncoding != "" {
+				w.Header().Set("Content-Encoding", obj.ContentEncoding)
+			}
+			w.Header().Set("X-Goog-Generation", "1")
+			_, _ = w.Write(obj.content)
+		case obj.content != nil:
+			w.WriteHeader(http.StatusPreconditionFailed)
+		default:
+			_, params, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+			if err != nil {
+				t.Errorf("ParseMediaType: %v", err)
+				return
+			}
+			mr := multipart.NewReader(r.Body, params["boundary"])
+			meta, err := mr.NextPart()
+			if err != nil {
+				t.Errorf("NextPart(meta): %v", err)
+				return
+			}
+			if err := json.NewDecoder(meta).Decode(&obj); err != nil {
+				t.Errorf("Decode: %v", err)
+			}
+			content, err := mr.NextPart()
+			if err != nil {
+				t.Errorf("NextPart(content): %v", err)
+				return
+			}
+			if obj.content, err = io.ReadAll(content); err != nil {
+				t.Errorf("ReadAll: %v", err)
+			}
+			_, _ = w.Write([]byte("{}"))
+		}
+	}, &http.Transport{DisableCompression: true})
+
+	snapshot := func() (string, []byte) {
+		mu.Lock()
+		defer mu.Unlock()
+		return obj.ContentEncoding, bytes.Clone(obj.content)
+	}
+	return s, snapshot
+}
+
+func TestFullBundleGzippedWhenEnabled(t *testing.T) {
+	want := makeBundle(t, 0, 0)
+	gs, snapshot := newFakeGCSBucket(t, "", nil)
+	s := &logResourceStore{objStore: gs, entriesPath: layout.EntriesPath, compressBundles: true}
+
+	if err := s.setEntryBundle(t.Context(), 0, 0, want); err != nil {
+		t.Fatalf("setEntryBundle: %v", err)
+	}
+	enc, stored := snapshot()
+	if enc != "gzip" {
+		t.Fatalf("Content-Encoding = %q, want gzip", enc)
+	}
+	if !bytes.Equal(gunzipBytes(t, stored), want) {
+		t.Fatal("stored bundle differs from written bundle")
+	}
+}
+
+func TestFullBundleUncompressedByDefault(t *testing.T) {
+	m := newMemObjStore()
+	s := &logResourceStore{objStore: m, entriesPath: layout.EntriesPath}
+
+	if err := s.setEntryBundle(t.Context(), 0, 0, makeBundle(t, 0, 0)); err != nil {
+		t.Fatalf("setEntryBundle: %v", err)
+	}
+	if m.compressed[layout.EntriesPath(0, 0)] {
+		t.Fatal("full bundle was compressed by default, want uncompressed")
+	}
+}
+
+func TestPartialBundleNotGzippedWhenEnabled(t *testing.T) {
+	m := newMemObjStore()
+	s := &logResourceStore{objStore: m, entriesPath: layout.EntriesPath, compressBundles: true}
+
+	if err := s.setEntryBundle(t.Context(), 0, 20, makeBundle(t, 0, 20)); err != nil {
+		t.Fatalf("setEntryBundle: %v", err)
+	}
+	if m.compressed[layout.EntriesPath(0, 20)] {
+		t.Fatal("partial bundle was compressed, want uncompressed")
+	}
+}
+
+func TestSetObjectGzipIdempotentOverGzipped(t *testing.T) {
+	want := makeBundle(t, 0, 0)
+	gs, _ := newFakeGCSBucket(t, "gzip", gzipBytes(t, want))
+	s := &logResourceStore{objStore: gs, entriesPath: layout.EntriesPath, compressBundles: true}
+
+	if err := s.setEntryBundle(t.Context(), 0, 0, want); err != nil {
+		t.Fatalf("setEntryBundle: %v", err)
+	}
+}
+
+func TestSetObjectGzipIdempotentOverUncompressed(t *testing.T) {
+	want := makeBundle(t, 0, 0)
+	gs, _ := newFakeGCSBucket(t, "", want)
+	s := &logResourceStore{objStore: gs, entriesPath: layout.EntriesPath, compressBundles: true}
+
+	if err := s.setEntryBundle(t.Context(), 0, 0, want); err != nil {
+		t.Fatalf("setEntryBundle: %v", err)
+	}
+}
+
+func TestSetObjectGzipRejectsMismatch(t *testing.T) {
+	existing := makeBundle(t, 0, 0)
+	different := append(bytes.Clone(existing), 'x')
+	gs, _ := newFakeGCSBucket(t, "gzip", gzipBytes(t, existing))
+	s := &logResourceStore{objStore: gs, entriesPath: layout.EntriesPath, compressBundles: true}
+
+	if err := s.setEntryBundle(t.Context(), 0, 0, different); err == nil {
+		t.Fatal("setEntryBundle succeeded with mismatched existing gzip object, want error")
+	}
+}
+
+func readCompatVersion(t *testing.T, db *spanner.Client, prefix string) int64 {
+	t.Helper()
+	row, err := db.Single().ReadRow(t.Context(), prefix+"Tessera", spanner.Key{0}, []string{"compatibilityVersion"})
+	if err != nil {
+		t.Fatalf("ReadRow: %v", err)
+	}
+	var v int64
+	if err := row.Columns(&v); err != nil {
+		t.Fatalf("Columns: %v", err)
+	}
+	return v
+}
+
+func TestInitDBSeedsVersion1ByDefault(t *testing.T) {
+	db, closeDB := newEmptySpannerDB(t)
+	defer closeDB()
+	defer db.Close()
+
+	st := &Storage{}
+	if err := initDB(t.Context(), testSpannerDB, db, prefixTable(""), st.minSchemaVersion()); err != nil {
+		t.Fatalf("initDB: %v", err)
+	}
+	if got := readCompatVersion(t, db, ""); got != minSchemaCompatibilityVersion {
+		t.Fatalf("compatibilityVersion = %d, want %d", got, minSchemaCompatibilityVersion)
+	}
+}
+
+func TestInitDBSeedsVersion2WhenCompressing(t *testing.T) {
+	db, closeDB := newEmptySpannerDB(t)
+	defer closeDB()
+	defer db.Close()
+
+	st := &Storage{cfg: Config{CompressEntryBundles: true}}
+	if err := initDB(t.Context(), testSpannerDB, db, prefixTable(""), st.minSchemaVersion()); err != nil {
+		t.Fatalf("initDB: %v", err)
+	}
+	if got := readCompatVersion(t, db, ""); got != compressedBundlesSchemaVersion {
+		t.Fatalf("compatibilityVersion = %d, want %d", got, compressedBundlesSchemaVersion)
+	}
+	// Re-running initDB must skip DDL on a v2 schema regardless of the requested minimum.
+	if err := initDB(t.Context(), testSpannerDB, db, prefixTable(""), minSchemaCompatibilityVersion); err != nil {
+		t.Fatalf("re-running initDB: %v", err)
+	}
+}
+
+func TestCheckDataCompatibilityRejectsCompressionOnV1(t *testing.T) {
+	db, closeDB := newSpannerDBWithPrefix(t, "log1_")
+	defer closeDB()
+	defer db.Close()
+
+	if err := initDB(t.Context(), testSpannerDB, db, prefixTable("log1_"), compressedBundlesSchemaVersion); err != nil {
+		t.Fatalf("initDB on existing v1 DB: %v", err)
+	}
+	if got := readCompatVersion(t, db, "log1_"); got != minSchemaCompatibilityVersion {
+		t.Fatalf("compatibilityVersion = %d, want %d", got, minSchemaCompatibilityVersion)
+	}
+
+	_, err := newSpannerCoordinator(t.Context(), db, prefixTable("log1_"), 1000, compressedBundlesSchemaVersion)
+	if err == nil {
+		t.Fatal("newSpannerCoordinator succeeded on v1 DB with compression required, want error")
+	}
+	wantSQL := "UPDATE log1_Tessera SET compatibilityVersion = 2 WHERE id = 0"
+	if !strings.Contains(err.Error(), wantSQL) {
+		t.Fatalf("error %q does not include %q", err, wantSQL)
+	}
+}
+
+func TestCheckDataCompatibilityAllowsUncompressedOnV2(t *testing.T) {
+	db, closeDB := newEmptySpannerDB(t)
+	defer closeDB()
+	defer db.Close()
+
+	if err := initDB(t.Context(), testSpannerDB, db, prefixTable(""), compressedBundlesSchemaVersion); err != nil {
+		t.Fatalf("initDB: %v", err)
+	}
+	if _, err := newSpannerCoordinator(t.Context(), db, prefixTable(""), 1000, minSchemaCompatibilityVersion); err != nil {
+		t.Fatalf("newSpannerCoordinator on v2 DB without compression: %v", err)
+	}
+}
+
+func TestNewAppenderPassesCompressEntryBundles(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	db, closeDB := newEmptySpannerDB(t)
+	defer closeDB()
+	defer db.Close()
+
+	if err := initDB(ctx, testSpannerDB, db, prefixTable(""), compressedBundlesSchemaVersion); err != nil {
+		t.Fatalf("initDB: %v", err)
+	}
+	seq, err := newSpannerCoordinator(ctx, db, prefixTable(""), 1000, compressedBundlesSchemaVersion)
+	if err != nil {
+		t.Fatalf("newSpannerCoordinator: %v", err)
+	}
+	sk, _ := mustGenerateKeys(t)
+	opts := tessera.NewAppendOptions().WithCheckpointInterval(minCheckpointInterval).WithCheckpointSigner(sk)
+	a, _, err := (&Storage{cfg: Config{CompressEntryBundles: true}}).newAppender(ctx, newMemObjStore(), seq, opts)
+	if err != nil {
+		t.Fatalf("newAppender: %v", err)
+	}
+	if !a.logStore.compressBundles {
+		t.Fatal("logStore.compressBundles = false, want true")
+	}
+	cancel()
+	a.jobs.Wait()
+}
+
 func mustGenerateKeys(t *testing.T) (note.Signer, note.Verifier) {
 	sk, vk, err := note.GenerateKey(nil, "testlog")
 	if err != nil {
@@ -1456,7 +1830,7 @@ func newTestMirrorWriter(t *testing.T, opts *tessera.MirrorOptions) (*mirrorWrit
 	t.Cleanup(closeDB)
 	t.Cleanup(db.Close)
 
-	seq, err := newSpannerCoordinator(t.Context(), db, prefixTable(""), 0)
+	seq, err := newSpannerCoordinator(t.Context(), db, prefixTable(""), 0, minSchemaCompatibilityVersion)
 	if err != nil {
 		t.Fatalf("newSpannerCoordinator: %v", err)
 	}
@@ -1587,7 +1961,7 @@ func TestMirrorWriter_UpdateCheckpoint(t *testing.T) {
 				t.Fatalf("IntegrateBundles: %v", err)
 			}
 			if test.publishedCP != nil {
-				if err := m.setObject(ctx, layout.CheckpointPath, test.publishedCP, nil, "", ""); err != nil {
+				if err := m.setObject(ctx, layout.CheckpointPath, test.publishedCP, nil, "", "", false); err != nil {
 					t.Fatalf("setObject: %v", err)
 				}
 			}

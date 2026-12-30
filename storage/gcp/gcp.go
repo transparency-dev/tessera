@@ -30,6 +30,7 @@ package gcp
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/binary"
 	"encoding/gob"
@@ -84,6 +85,7 @@ const (
 	ckptContType     = "text/plain; charset=utf-8"
 	logCacheControl  = "max-age=604800,immutable"
 	ckptCacheControl = "no-cache"
+	gzipContEnc      = "gzip"
 
 	DefaultIntegrationSizeLimit = 5 * 4096
 
@@ -95,14 +97,19 @@ const (
 	// BYTES column, with some headroom for the gob encoding.
 	defaultSeqTableMaxBatchByteSize = 9 << 20 // 9 MiB
 
-	// SchemaCompatibilityVersion represents the expected version (e.g. layout & serialisation) of stored data.
+	minSchemaCompatibilityVersion  = 1
+	compressedBundlesSchemaVersion = 2
+
+	// SchemaCompatibilityVersion is the highest version (e.g. layout & serialisation) of stored data
+	// supported by this version of the Tessera library.
 	//
-	// A binary built with a given version of the Tessera library is compatible with stored data created by a different version
-	// of the library if and only if this value is the same as the compatibilityVersion stored in the Tessera table.
+	// Logs with Tessera.compatibilityVersion in [1, SchemaCompatibilityVersion] are supported:
+	//   - 1: entry bundles are stored uncompressed.
+	//   - 2: full entry bundles may also be stored with Content-Encoding: gzip (see Config.CompressEntryBundles).
 	//
 	// NOTE: if changing this version, you need to consider whether end-users are going to update their schema instances to be
 	// compatible with the new format, and provide a means to do it if so.
-	SchemaCompatibilityVersion = 1
+	SchemaCompatibilityVersion = compressedBundlesSchemaVersion
 
 	// defaultAssignEntriesTimeout is the default context timeout applied when assigning a batch of entries to the Spanner sequencer.
 	defaultAssignEntriesTimeout = 2 * time.Second
@@ -170,6 +177,23 @@ type Config struct {
 	// TODO: consider providing a mechanism to set both BucketPrefix and SpannerTablePrefix
 	// from a single string to avoid misconfiguration foot-guns.
 	SpannerTablePrefix string
+
+	// CompressEntryBundles stores newly written full entry bundles with Content-Encoding: gzip.
+	// Partial bundles stay uncompressed so an already-running binary without gzip support on the
+	// gRPC GCS client cannot append to raw compressed bytes.
+	//
+	// Requires schema compatibilityVersion >= 2 in the Tessera table so older binaries refuse to
+	// start against the log. New logs are initialised with version 2 when set; existing version 1
+	// logs refuse to start until all accessing binaries are upgraded and compatibilityVersion is
+	// updated to 2.
+	CompressEntryBundles bool
+}
+
+func (s *Storage) minSchemaVersion() int64 {
+	if s.cfg.CompressEntryBundles {
+		return compressedBundlesSchemaVersion
+	}
+	return minSchemaCompatibilityVersion
 }
 
 // tablePrefixRE matches valid values for a Spanner table prefix: empty, or a leading
@@ -263,12 +287,12 @@ func (s *Storage) Appender(ctx context.Context, opts *tessera.AppendOptions) (*t
 	table := func(t string) string {
 		return s.cfg.SpannerTablePrefix + t
 	}
-	if err := initDB(ctx, s.cfg.Spanner, spannerClient, table); err != nil {
+	if err := initDB(ctx, s.cfg.Spanner, spannerClient, table, s.minSchemaVersion()); err != nil {
 		closeClient()
 		return nil, nil, fmt.Errorf("failed to verify/init Spanner schema: %v", err)
 	}
 
-	seq, err := newSpannerCoordinator(ctx, spannerClient, table, uint64(opts.PushbackMaxOutstanding()))
+	seq, err := newSpannerCoordinator(ctx, spannerClient, table, uint64(opts.PushbackMaxOutstanding()), s.minSchemaVersion())
 	if err != nil {
 		closeClient()
 		return nil, nil, fmt.Errorf("failed to create Spanner coordinator: %v", err)
@@ -300,8 +324,9 @@ func (s *Storage) newAppender(ctx context.Context, o objStore, seq *spannerCoord
 
 	a := &Appender{
 		logStore: &logResourceStore{
-			objStore:    o,
-			entriesPath: opts.EntriesPath(),
+			objStore:        o,
+			entriesPath:     opts.EntriesPath(),
+			compressBundles: s.cfg.CompressEntryBundles,
 		},
 		sequencer:       seq,
 		cpUpdated:       make(chan struct{}),
@@ -549,18 +574,19 @@ func (a *Appender) updateCheckpoint(ctx context.Context, size uint64, root []byt
 type objStore interface {
 	getObject(ctx context.Context, obj string) ([]byte, *gcs.ReaderObjectAttrs, error)
 	objectExists(ctx context.Context, obj string) (bool, error)
-	setObject(ctx context.Context, obj string, data []byte, cond *gcs.Conditions, contType string, cacheCtl string) error
+	setObject(ctx context.Context, obj string, data []byte, cond *gcs.Conditions, contType string, cacheCtl string, compress bool) error
 	deleteObjectsWithPrefix(ctx context.Context, prefix string) error
 }
 
 // logResourceStore knows how to read and write entries which represent a tiles log inside an objStore.
 type logResourceStore struct {
-	objStore    objStore
-	entriesPath func(uint64, uint8) string
+	objStore        objStore
+	entriesPath     func(uint64, uint8) string
+	compressBundles bool
 }
 
 func (lrs *logResourceStore) setCheckpoint(ctx context.Context, cpRaw []byte) error {
-	return lrs.objStore.setObject(ctx, layout.CheckpointPath, cpRaw, nil, ckptContType, ckptCacheControl)
+	return lrs.objStore.setObject(ctx, layout.CheckpointPath, cpRaw, nil, ckptContType, ckptCacheControl, false)
 }
 
 func (lrs *logResourceStore) getCheckpoint(ctx context.Context) ([]byte, error) {
@@ -580,7 +606,7 @@ func (s *logResourceStore) setTile(ctx context.Context, level, index uint64, par
 	start := time.Now()
 
 	tPath := layout.TilePath(level, index, partial)
-	err := s.objStore.setObject(ctx, tPath, data, &gcs.Conditions{DoesNotExist: true}, logContType, logCacheControl)
+	err := s.objStore.setObject(ctx, tPath, data, &gcs.Conditions{DoesNotExist: true}, logContType, logCacheControl, false)
 	opsHistogram.Record(ctx, time.Since(start).Milliseconds(), metric.WithAttributes(opNameKey.String("writeTile")))
 	return err
 }
@@ -666,10 +692,16 @@ func (s *logResourceStore) getEntryBundle(ctx context.Context, bundleIndex uint6
 // setEntryBundle idempotently stores the serialised entry bundle at the location implied by the bundleIndex and treeSize.
 func (s *logResourceStore) setEntryBundle(ctx context.Context, bundleIndex uint64, p uint8, bundleRaw []byte) error {
 	objName := s.entriesPath(bundleIndex, p)
+	// Only full bundles (p == 0) are gzipped. GCS decompresses them for HTTP clients
+	// that omit Accept-Encoding: gzip (https://cloud.google.com/storage/docs/transcoding).
+	// Partial bundles stay uncompressed because updateEntryBundles reads and extends them
+	// verbatim, so an already-running binary without gzip support on the gRPC GCS client
+	// would otherwise corrupt the log.
+	compress := s.compressBundles && p == 0
 	// Note that setObject does an idempotent interpretation of DoesNotExist - it only
 	// returns an error if the named object exists _and_ contains different data to what's
 	// passed in here.
-	if err := s.objStore.setObject(ctx, objName, bundleRaw, &gcs.Conditions{DoesNotExist: true}, logContType, logCacheControl); err != nil {
+	if err := s.objStore.setObject(ctx, objName, bundleRaw, &gcs.Conditions{DoesNotExist: true}, logContType, logCacheControl, compress); err != nil {
 		return fmt.Errorf("setObject(%q): %v", objName, err)
 
 	}
@@ -840,8 +872,9 @@ type spannerCoordinator struct {
 	// closeClient, if set, closes dbPool. It's set only when Tessera created dbPool.
 	closeClient func()
 	// table returns the provided table name with the configured table prefix, if any, prepended.
-	table          func(string) string
-	maxOutstanding uint64
+	table            func(string) string
+	maxOutstanding   uint64
+	minCompatVersion int64
 
 	// seqTableMaxBatchByteSize is the maximum byte size of a batch of entries to be written to the "V" field in the "Seq" table.
 	seqTableMaxBatchByteSize int
@@ -849,11 +882,12 @@ type spannerCoordinator struct {
 
 // newSpannerCoordinator returns a new spannerSequencer struct which uses the provided
 // spanner resource name for its spanner connection.
-func newSpannerCoordinator(ctx context.Context, dbPool *spanner.Client, table func(string) string, maxOutstanding uint64) (*spannerCoordinator, error) {
+func newSpannerCoordinator(ctx context.Context, dbPool *spanner.Client, table func(string) string, maxOutstanding uint64, minCompatVersion int64) (*spannerCoordinator, error) {
 	r := &spannerCoordinator{
 		dbPool:                   dbPool,
 		table:                    table,
 		maxOutstanding:           maxOutstanding,
+		minCompatVersion:         minCompatVersion,
 		seqTableMaxBatchByteSize: defaultSeqTableMaxBatchByteSize,
 	}
 	if err := r.checkDataCompatibility(ctx); err != nil {
@@ -888,7 +922,7 @@ func (s *spannerCoordinator) close() {
 //   - GCCoord
 //     This table coordinates garbage collection of unneeded partial tiles
 //     and entry bundles.
-func initDB(ctx context.Context, spannerDB string, dbPool *spanner.Client, table func(string) string) error {
+func initDB(ctx context.Context, spannerDB string, dbPool *spanner.Client, table func(string) string, compatVersion int64) error {
 	// Skip the (slow, even when no-op) DDL if the schema is already present. Keep schemaInitialised in sync with this.
 	if schemaInitialised(ctx, dbPool, table) {
 		return nil
@@ -906,7 +940,7 @@ func initDB(ctx context.Context, spannerDB string, dbPool *spanner.Client, table
 			fmt.Sprintf("ALTER TABLE %s ADD COLUMN IF NOT EXISTS size INT64", table("PubCoord")),
 		},
 		[][]*spanner.Mutation{
-			{spanner.Insert(table("Tessera"), []string{"id", "compatibilityVersion"}, []any{0, SchemaCompatibilityVersion})},
+			{spanner.Insert(table("Tessera"), []string{"id", "compatibilityVersion"}, []any{0, compatVersion})},
 			{spanner.Insert(table("SeqCoord"), []string{"id", "next"}, []any{0, 0})},
 			{spanner.Insert(table("IntCoord"), []string{"id", "seq", "rootHash"}, []any{0, 0, rfc6962.DefaultHasher.EmptyRoot()})},
 			{spanner.Insert(table("PubCoord"), []string{"id", "publishedAt", "size"}, []any{0, time.Unix(0, 0), 0})},
@@ -915,14 +949,14 @@ func initDB(ctx context.Context, spannerDB string, dbPool *spanner.Client, table
 }
 
 // schemaInitialised reports whether everything initDB creates is present (tables, PubCoord.size,
-// seed rows) at this SchemaCompatibilityVersion. Any error reads as false, so initDB runs as before.
+// seed rows) at a supported schema compatibility version. Any error reads as false, so initDB runs as before.
 func schemaInitialised(ctx context.Context, dbPool *spanner.Client, table func(string) string) bool {
 	row, err := dbPool.Single().ReadRow(ctx, table("Tessera"), spanner.Key{0}, []string{"compatibilityVersion"})
 	if err != nil {
 		return false
 	}
 	var compat int64
-	if err := row.Columns(&compat); err != nil || compat != SchemaCompatibilityVersion {
+	if err := row.Columns(&compat); err != nil || compat < minSchemaCompatibilityVersion || compat > SchemaCompatibilityVersion {
 		return false
 	}
 	// Reading each seed row proves the table, columns, and row exist.
@@ -946,8 +980,8 @@ func schemaInitialised(ctx context.Context, dbPool *spanner.Client, table func(s
 	return true
 }
 
-// checkDataCompatibility compares the Tessera library SchemaCompatibilityVersion with the one stored in the
-// database, and returns an error if they are not identical.
+// checkDataCompatibility verifies that the stored compatibilityVersion is supported by this
+// version of the Tessera library and satisfies s.minCompatVersion.
 func (s *spannerCoordinator) checkDataCompatibility(ctx context.Context) error {
 	row, err := s.dbPool.Single().ReadRow(ctx, s.table("Tessera"), spanner.Key{0}, []string{"compatibilityVersion"})
 	if err != nil {
@@ -958,8 +992,11 @@ func (s *spannerCoordinator) checkDataCompatibility(ctx context.Context) error {
 		return fmt.Errorf("failed to scan schema compatibilityVersion: %v", err)
 	}
 
-	if compat != SchemaCompatibilityVersion {
-		return fmt.Errorf("schema compatibilityVersion (%d) != library compatibilityVersion (%d)", compat, SchemaCompatibilityVersion)
+	if compat < minSchemaCompatibilityVersion || compat > SchemaCompatibilityVersion {
+		return fmt.Errorf("schema compatibilityVersion (%d) is outside supported range [%d, %d]", compat, minSchemaCompatibilityVersion, SchemaCompatibilityVersion)
+	}
+	if compat < s.minCompatVersion {
+		return fmt.Errorf("CompressEntryBundles requires schema compatibilityVersion >= %d (got %d); upgrade and restart all binaries accessing this log first, then run: UPDATE %s SET compatibilityVersion = %d WHERE id = 0", s.minCompatVersion, compat, s.table("Tessera"), s.minCompatVersion)
 	}
 	return nil
 }
@@ -1441,8 +1478,20 @@ func (s *gcsStorage) getObject(ctx context.Context, obj string) ([]byte, *gcs.Re
 			return nil, nil, fmt.Errorf("getObject: failed to create reader for object %q in bucket %q: %w", obj, s.bucket, err)
 		}
 
-		d, err := io.ReadAll(r)
+		var src io.Reader = r
+		// The gRPC client, unlike the HTTP one, doesn't decompress gzipped objects.
+		if r.Attrs.ContentEncoding == gzipContEnc && !r.Attrs.Decompressed {
+			zr, err := gzip.NewReader(r)
+			if err != nil {
+				_ = r.Close()
+				return nil, nil, fmt.Errorf("failed to read %q: %v", obj, err)
+			}
+			defer func() { _ = zr.Close() }()
+			src = zr
+		}
+		d, err := io.ReadAll(src)
 		if err != nil {
+			_ = r.Close()
 			return nil, nil, fmt.Errorf("failed to read %q: %v", obj, err)
 		}
 		return d, &r.Attrs, r.Close()
@@ -1471,6 +1520,7 @@ func (s *gcsStorage) objectExists(ctx context.Context, obj string) (bool, error)
 }
 
 // setObject stores the provided data in the specified object, optionally gated by a condition.
+// When compress is true, data is gzip-compressed and stored with Content-Encoding: gzip.
 //
 // cond can be used to specify preconditions for the write (e.g. write iff not exists, write iff
 // current generation is X, etc.), or nil can be passed if no preconditions are desired.
@@ -1478,7 +1528,7 @@ func (s *gcsStorage) objectExists(ctx context.Context, obj string) (bool, error)
 // Note that when preconditions are specified and are not met, an error will be returned *unless*
 // the currently stored data is bit-for-bit identical to the data to-be-written.
 // This is intended to provide idempotentency for writes.
-func (s *gcsStorage) setObject(ctx context.Context, objName string, data []byte, cond *gcs.Conditions, contType string, cacheCtl string) error {
+func (s *gcsStorage) setObject(ctx context.Context, objName string, data []byte, cond *gcs.Conditions, contType string, cacheCtl string, compress bool) error {
 	return otel.TraceErr(ctx, "tessera.storage.gcp.setObject", tracer, func(ctx context.Context, span trace.Span) error {
 		// objName deliberately stays unprefixed so the precondition-failed
 		// recovery getObject call below, which applies bucketPrefix itself,
@@ -1502,9 +1552,21 @@ func (s *gcsStorage) setObject(ctx context.Context, objName string, data []byte,
 		}
 		w.ContentType = contType
 		w.CacheControl = cacheCtl
+		if compress {
+			w.ContentEncoding = gzipContEnc
+		}
 		// Limit the amount of memory used for buffers, see https://pkg.go.dev/cloud.google.com/go/storage#Writer
 		w.ChunkSize = len(data) + 1024
-		if _, err := w.Write(data); err != nil {
+		var err error
+		if compress {
+			zw := gzip.NewWriter(w)
+			if _, err = zw.Write(data); err == nil {
+				err = zw.Close()
+			}
+		} else {
+			_, err = w.Write(data)
+		}
+		if err != nil {
 			return fmt.Errorf("failed to write object %q to bucket %q: %w", prefixedName, s.bucket, err)
 		}
 
@@ -1598,10 +1660,10 @@ func (s *Storage) MirrorWriter(ctx context.Context, opts *tessera.MirrorOptions)
 	table := func(t string) string {
 		return s.cfg.SpannerTablePrefix + t
 	}
-	if err := initDB(ctx, s.cfg.Spanner, s.cfg.SpannerClient, table); err != nil {
+	if err := initDB(ctx, s.cfg.Spanner, s.cfg.SpannerClient, table, s.minSchemaVersion()); err != nil {
 		return nil, nil, fmt.Errorf("failed to verify/init Spanner schema: %v", err)
 	}
-	seq, err := newSpannerCoordinator(ctx, s.cfg.SpannerClient, table, 0)
+	seq, err := newSpannerCoordinator(ctx, s.cfg.SpannerClient, table, 0, s.minSchemaVersion())
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to create Spanner coordinator: %v", err)
 	}
@@ -1613,8 +1675,9 @@ func (s *Storage) MirrorWriter(ctx context.Context, opts *tessera.MirrorOptions)
 	m := &mirrorWriter{
 		seq: seq,
 		logStore: &logResourceStore{
-			objStore:    gs,
-			entriesPath: opts.EntriesPath(),
+			objStore:        gs,
+			entriesPath:     opts.EntriesPath(),
+			compressBundles: s.cfg.CompressEntryBundles,
 		},
 	}
 	lr := &LogReader{
@@ -1854,11 +1917,11 @@ func (s *Storage) MigrationWriter(ctx context.Context, opts *tessera.MigrationOp
 	table := func(t string) string {
 		return s.cfg.SpannerTablePrefix + t
 	}
-	if err := initDB(ctx, s.cfg.Spanner, s.cfg.SpannerClient, table); err != nil {
+	if err := initDB(ctx, s.cfg.Spanner, s.cfg.SpannerClient, table, s.minSchemaVersion()); err != nil {
 		return nil, nil, fmt.Errorf("failed to verify/init Spanner schema: %v", err)
 	}
 
-	seq, err := newSpannerCoordinator(ctx, s.cfg.SpannerClient, table, 0)
+	seq, err := newSpannerCoordinator(ctx, s.cfg.SpannerClient, table, 0, s.minSchemaVersion())
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to create Spanner sequencer: %v", err)
 	}
@@ -1874,7 +1937,8 @@ func (s *Storage) MigrationWriter(ctx context.Context, opts *tessera.MigrationOp
 				bucket:       s.cfg.Bucket,
 				bucketPrefix: s.cfg.BucketPrefix,
 			},
-			entriesPath: opts.EntriesPath(),
+			entriesPath:     opts.EntriesPath(),
+			compressBundles: s.cfg.CompressEntryBundles,
 		},
 	}
 
