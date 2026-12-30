@@ -1,6 +1,6 @@
-# Conformance testing binary for AWS / S3+MySQL
+# Conformance testing binary for AWS / S3+MySQL (deprecated `storage/aws` API)
 
-This binary is used for checking Tessera conformance against S3-compatible object storage and MySQL (including AWS S3 + Aurora MySQL).
+This binary stays on the deprecated [`storage/aws`](/storage/aws/) compatibility wrapper so CI continues to exercise backwards compatibility end-to-end. New deployments should use [`cmd/conformance/objstore`](../objstore/).
 
 To run it locally against MySQL and SeaweedFS using Docker Compose:
 
